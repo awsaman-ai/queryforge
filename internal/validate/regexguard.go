@@ -91,7 +91,11 @@ func UnsafeRegexShape(pat string) (fragment string, unsafe bool) {
 			// already contains one. `(a+)+` — the outer + can hand the inner +
 			// any split of the same characters, and on a non-match the engine
 			// tries all of them.
-			if q == quantUnbounded && top.hasUnbounded {
+			//
+			// A high enough bound is no better (BUG-31): `(a+){1,20}` still tries
+			// every way to cut the subject into up to twenty pieces. Small counts
+			// stay legal, because `([0-9]+\.){3}` is how people write an IP address.
+			if (q == quantUnbounded || q == quantBounded && boundAt(pat, i+1) >= maxOuterRepeat) && top.hasUnbounded {
 				return pat[top.start:next], true
 			}
 
@@ -184,6 +188,30 @@ func quantifierAt(pat string, i int) (kind int, next int) {
 	return quantNone, i
 }
 
+// maxOuterRepeat is the repetition count at which a group holding an unbounded
+// quantifier is treated as if it were itself unbounded.
+const maxOuterRepeat = 10
+
+// boundAt returns the upper bound of the bounded quantifier at index i: 1 for
+// `?`, n for `{n}`, m for `{n,m}`. The caller has already classified it, so the
+// shape is known to be well formed. Counts too large to matter are capped.
+func boundAt(pat string, i int) int {
+	if pat[i] != '{' {
+		return 1
+	}
+	n := 0
+	for i++; i < len(pat) && pat[i] != '}'; i++ {
+		if pat[i] == ',' {
+			n = 0 // the maximum follows
+			continue
+		}
+		if n < maxOuterRepeat {
+			n = n*10 + int(pat[i]-'0')
+		}
+	}
+	return n
+}
+
 // skipQuantifierModifier steps over a lazy (`?`) or possessive (`+`) suffix.
 //
 // Laziness changes which match is preferred, not how many paths exist, so `(a+?)+?`
@@ -228,6 +256,6 @@ func describeUnsafeRegex(fragment string) string {
 		shown = shown[:maxFragment] + "…"
 	}
 	return "regex pattern " + strings.TrimSpace(shown) +
-		" nests an unbounded quantifier inside a quantified group, which can take " +
-		"exponential time to evaluate; rewrite it with a bounded repetition such as {1,20}"
+		" repeats a group that already contains a repetition, which can take " +
+		"exponential time to evaluate; remove one of the two repetitions (for example a+ instead of (a+)+)"
 }

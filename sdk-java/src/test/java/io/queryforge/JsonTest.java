@@ -142,10 +142,10 @@ class JsonTest {
     }
 
     @Test
-    @DisplayName("an integer too large for long degrades to double rather than failing")
+    @DisplayName("an integer too large for long keeps every digit")
     void handlesOversizedIntegers() {
         Object value = Json.read("99999999999999999999999");
-        assertInstanceOf(Double.class, value);
+        assertEquals(new java.math.BigInteger("99999999999999999999999"), value);
     }
 
     @Test

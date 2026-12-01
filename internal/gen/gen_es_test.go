@@ -122,7 +122,7 @@ func TestESKeywordVsTextPath(t *testing.T) {
 
 	eq = genES(t, c, &Query{Version: ASTVersion, Entity: "Order",
 		Filter: testutil.Comp("customerName", OpContains, testutil.VStr("John"))})
-	match, ok := eq.Query["match"].(map[string]any)
+	match, ok := eq.Query["match_phrase"].(map[string]any)
 	if !ok || match["customerName"] != "John" {
 		t.Errorf("contains should hit the text path: %#v", eq.Query)
 	}

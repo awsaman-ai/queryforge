@@ -48,7 +48,7 @@ func TestTranslateHappyPath(t *testing.T) {
 	if res.RepairAttempts != 0 {
 		t.Errorf("expected 0 repairs, got %d", res.RepairAttempts)
 	}
-	if !strings.HasPrefix(res.Query.SQL, "SELECT * FROM orders WHERE") {
+	if !strings.HasPrefix(res.Query.SQL, "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE") {
 		t.Errorf("unexpected SQL: %s", res.Query.SQL)
 	}
 	if res.Explain == "" || res.Raw == "" {

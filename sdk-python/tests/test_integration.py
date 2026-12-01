@@ -92,6 +92,19 @@ def test_scope_is_applied_and_reported(config, valid_ast):
     assert applied.declared is True
 
 
+def test_large_integer_scope_survives_the_round_trip(config, valid_ast):
+    big = 9007199254740993  # 2**53 + 1: not representable as a float
+    result = QueryForge.postgres(config).generate(valid_ast, scope={"tenant_id": big})
+    assert big in result.args
+
+
+def test_a_float_too_large_to_be_exact_is_refused_as_scope(config, valid_ast):
+    from queryforge import InvalidScopeError
+
+    with pytest.raises(InvalidScopeError):
+        QueryForge.postgres(config).generate(valid_ast, scope={"tenant_id": 9007199254740992.0})
+
+
 def test_scope_stays_out_of_the_reported_ast_by_default(config, valid_ast):
     """The default AST round-trips: feed it back and get the identical query."""
     forge = QueryForge.postgres(config)

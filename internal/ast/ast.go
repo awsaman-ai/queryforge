@@ -9,6 +9,7 @@
 package ast
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -150,7 +151,9 @@ type Value struct {
 	Kind ValueKind
 
 	// Payload for string/number/boolean/enum/date/array.
-	// Numbers decode as float64 and arrays as []any (JSON semantics).
+	// Numbers decode as float64 and arrays as []any (JSON semantics), except that
+	// an integer too large for a float64 to hold exactly decodes as int64 or
+	// uint64 (number.go).
 	V any
 
 	// Payload for relative_date (Unit, Amount) and period (Unit, From, To).
@@ -224,10 +227,12 @@ func (v *Value) UnmarshalJSON(data []byte) error {
 	v.V = nil
 	if len(raw.V) > 0 && string(raw.V) != "null" {
 		var payload any
-		if err := json.Unmarshal(raw.V, &payload); err != nil {
+		dec := json.NewDecoder(bytes.NewReader(raw.V))
+		dec.UseNumber() // a large integer must not pass through float64
+		if err := dec.Decode(&payload); err != nil {
 			return err
 		}
-		v.V = payload
+		v.V = exactNumbers(payload)
 	}
 	return nil
 }
@@ -244,10 +249,19 @@ func (v Value) AsBool() (bool, bool) {
 	return b, ok
 }
 
-// AsFloat returns the payload as a float64 (the JSON number type).
+// AsFloat returns the payload as a float64 (the JSON number type). An integer
+// too large for that is rounded, so nothing that identifies a row may be built
+// from it: bind v.V itself, guarded by IsNumber.
 func (v Value) AsFloat() (float64, bool) {
-	f, ok := v.V.(float64)
-	return f, ok
+	switch x := v.V.(type) {
+	case float64:
+		return x, true
+	case int64:
+		return float64(x), true
+	case uint64:
+		return float64(x), true
+	}
+	return 0, false
 }
 
 // AsSlice returns the payload as a slice when the kind is array.

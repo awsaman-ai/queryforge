@@ -23,7 +23,7 @@ import (
 
 // PromptVersion identifies the prompt template. Bumping it lets prompt changes
 // be A/B tested and rolled back, and it is cheap to log per request.
-const PromptVersion = "qf-planner-v4" // v4: forward-period examples; v3: calendar periods + config timezone
+const PromptVersion = "qf-planner-v5" // v5: nested distinct example; v4: forward-period examples; v3: calendar periods + config timezone
 
 // RepairKind says why a previous attempt was rejected, so the retry prompt can
 // tell the model something actionable instead of a generic "try again".
@@ -198,7 +198,15 @@ func arrayElementGuidance(c *config.Config) string {
 			return "Some fields above live inside an array of objects. By default, AND-ed predicates on fields of the same array must all hold for ONE element (\"the batch is from Acme and has under 5 units\"). " +
 				"When the request says the predicates hold for DIFFERENT elements (\"a batch from Acme and a different/another/other batch expiring soon\"), put them in an AND node with \"distinct\":true: " +
 				"{\"type\":\"logical\",\"op\":\"AND\",\"distinct\":true,\"children\":[...]}. Each child of a distinct AND is matched against its own element; group predicates that must share an element in a nested AND child. " +
-				"\"distinct\" is only valid on AND.\n"
+				"\"distinct\" is only valid on AND.\n" +
+				// BUG-11: the rule above was stated only in prose, and models copied the flat
+				// shape, putting three predicates on three elements. The mixed case needs a
+				// picture. Placeholder names, so no real field is suggested.
+				"Example, \"one item with F1 = A and F2 over 5, and a different item with F1 = B\" (F1 and F2 on the first item share an element, so they are grouped): " +
+				`{"type":"logical","op":"AND","distinct":true,"children":[` +
+				`{"type":"logical","op":"AND","children":[{"type":"comparison","field":"F1","operator":"equals","value":{"kind":"string","v":"A"}},` +
+				`{"type":"comparison","field":"F2","operator":"gt","value":{"kind":"number","v":5}}]},` +
+				`{"type":"comparison","field":"F1","operator":"equals","value":{"kind":"string","v":"B"}}]}` + "\n"
 		}
 	}
 	return ""

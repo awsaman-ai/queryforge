@@ -29,8 +29,10 @@ package scope
 // enum fails loudly at the call instead of silently matching nothing.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"sort"
 	"strconv"
@@ -255,7 +257,10 @@ func scopeScalarFilter(name string, raw any, f *config.Field, declared bool, c *
 	kind, payload, ok := scopeScalarValue(raw)
 	if !ok {
 		return ScopeFilter{}, fmt.Errorf("%w: field %q has unsupported value type %T; "+
-			"use a string, number, bool, time.Time, or a slice of those", ErrScope, name, raw)
+			"use a string, number, bool, time.Time, or a slice of those%s", ErrScope, name, raw, byteHint(raw))
+	}
+	if err := checkPayload(payload); err != nil {
+		return ScopeFilter{}, fmt.Errorf("%w: field %q %w", ErrScope, name, err)
 	}
 	if blankString(kind, payload) {
 		return ScopeFilter{}, fmt.Errorf("%w: field %q has an empty value; a scope value must not be blank "+
@@ -296,6 +301,9 @@ func scopeListFilter(name string, elems []any, f *config.Field, declared bool, c
 		if !ok {
 			return ScopeFilter{}, fmt.Errorf("%w: field %q element %d has unsupported value type %T; "+
 				"list elements must be strings, numbers, bools, or time.Time", ErrScope, name, i, e)
+		}
+		if err := checkPayload(payload); err != nil {
+			return ScopeFilter{}, fmt.Errorf("%w: field %q element %d %w", ErrScope, name, i, err)
 		}
 		// One blank entry in an IN list is the same silent bug as a blank
 		// scalar, but harder to spot: the other elements still match, so the
@@ -382,9 +390,54 @@ func coerceKind(inferred ast.ValueKind, declared config.FieldType) ast.ValueKind
 	}
 }
 
+// checkPayload rejects a scope value that would not reach the database as the
+// value the caller holds.
+//
+// Integers arrive here exact (ast.NumberFromInt), so a float64 at or above 2^53
+// came from a float in the caller's own code, most often an id decoded from JSON
+// into an any. Its low digits are already gone, and the id it now spells may
+// belong to another tenant (BUG-12).
+func checkPayload(payload any) error {
+	switch x := payload.(type) {
+	case float64:
+		if !ast.IsNumber(x) {
+			return errors.New("is not a finite number")
+		}
+		if math.Abs(x) >= ast.MaxExactFloatInt {
+			return errors.New("is a floating-point number too large to hold an integer exactly; " +
+				"pass it as int64, uint64, json.Number or a string")
+		}
+	case json.Number:
+		return errors.New("is a number too large to represent exactly; pass it as a string")
+	case string:
+		if strings.ContainsRune(x, 0) {
+			return errors.New("contains a NUL character")
+		}
+	}
+	return nil
+}
+
+// byteHint explains the commonest unsupported type: a raw UUID or key.
+func byteHint(raw any) string {
+	rv := reflect.ValueOf(raw)
+	for rv.Kind() == reflect.Pointer && !rv.IsNil() {
+		rv = rv.Elem()
+	}
+	if isBytes(rv) {
+		return "; for a UUID or other byte identifier pass its text form, e.g. id.String()"
+	}
+	return ""
+}
+
+// isBytes reports whether rv is a slice or array of bytes, whatever its name.
+func isBytes(rv reflect.Value) bool {
+	k := rv.Kind()
+	return (k == reflect.Slice || k == reflect.Array) && rv.Type().Elem().Kind() == reflect.Uint8
+}
+
 // scopeScalarValue maps a Go scalar onto an AST value kind and the payload the
-// rest of the library expects. Numbers normalize to float64 and times to RFC3339
-// strings, matching exactly what JSON decoding of a model-produced AST yields —
+// rest of the library expects. Times normalize to RFC3339 strings and numbers to
+// the same payloads JSON decoding of a model-produced AST yields (ast/number.go),
 // so a scope predicate and a model predicate on the same field are byte-identical
 // downstream, and the generators need no scope-specific code path.
 func scopeScalarValue(raw any) (ast.ValueKind, any, bool) {
@@ -408,7 +461,7 @@ func scopeScalarValue(raw any) (ast.ValueKind, any, bool) {
 		return ast.KindDate, x.UTC().Format(time.RFC3339), true
 
 	case int:
-		return ast.KindNumber, float64(x), true
+		return ast.KindNumber, ast.NumberFromInt(int64(x)), true
 	case int8:
 		return ast.KindNumber, float64(x), true
 	case int16:
@@ -416,9 +469,9 @@ func scopeScalarValue(raw any) (ast.ValueKind, any, bool) {
 	case int32:
 		return ast.KindNumber, float64(x), true
 	case int64:
-		return ast.KindNumber, float64(x), true
+		return ast.KindNumber, ast.NumberFromInt(x), true
 	case uint:
-		return ast.KindNumber, float64(x), true
+		return ast.KindNumber, ast.NumberFromUint(uint64(x)), true
 	case uint8:
 		return ast.KindNumber, float64(x), true
 	case uint16:
@@ -426,7 +479,12 @@ func scopeScalarValue(raw any) (ast.ValueKind, any, bool) {
 	case uint32:
 		return ast.KindNumber, float64(x), true
 	case uint64:
-		return ast.KindNumber, float64(x), true
+		return ast.KindNumber, ast.NumberFromUint(x), true
+	case json.Number: // the stdio protocol, and any caller decoding with UseNumber
+		if p, ok := ast.NumberFromJSON(x); ok {
+			return ast.KindNumber, p, true
+		}
+		return ast.KindNumber, x, true // checkPayload reports it
 	case float32:
 		return ast.KindNumber, float64(x), true
 	case float64:
@@ -441,13 +499,14 @@ func scopeScalarValue(raw any) (ast.ValueKind, any, bool) {
 // element type ([]string, []int, []any, …) so callers are not forced to build
 // []any by hand.
 //
-// []byte is rejected: it is a slice, but a caller passing one means "these
-// bytes" (an id, a key) and would otherwise get an IN over 16 separate numbers.
+// Bytes are rejected: []byte, or an array type such as uuid.UUID, is a slice, but
+// a caller passing one means "these bytes" (an id, a key) and would otherwise get
+// an IN over 16 separate numbers (BUG-24).
 func scopeElems(raw any) ([]any, bool) {
-	if _, isBytes := raw.([]byte); isBytes {
+	rv := reflect.ValueOf(raw)
+	if isBytes(rv) {
 		return nil, false // falls through to the scalar path, which reports the type
 	}
-	rv := reflect.ValueOf(raw)
 	switch rv.Kind() {
 	case reflect.Slice, reflect.Array:
 		out := make([]any, rv.Len())

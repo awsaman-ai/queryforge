@@ -184,18 +184,24 @@ func TestPolicyIgnoresNonTriggeringOperator(t *testing.T) {
 	}
 }
 
-// TestPolicyCompanionFoundAcrossBranches: "also filtered somewhere in the
-// question" means anywhere in the tree — AND, OR, or nested — not
-// positionally related to the trigger. Country sits in an unrelated OR
-// branch here and still satisfies the rule.
-func TestPolicyCompanionFoundAcrossBranches(t *testing.T) {
+// TestPolicyCompanionInOneORBranchIsNotEnough: the other branch matches rows of
+// any country, so the rule's point is lost (BUG-19). A companion in every branch
+// does satisfy it.
+func TestPolicyCompanionInOneORBranchIsNotEnough(t *testing.T) {
 	c := policyConfig(t)
 	q := traveler(testutil.And(
 		testutil.Comp("passportExpiry", OpBefore, testutil.VRel("day", 0)),
 		testutil.Or(testutil.Comp("country", OpEquals, testutil.VStr("IN")), testutil.Comp("name", OpContains, testutil.VStr("smith"))),
 	))
+	if err := Validate(q, c); err == nil {
+		t.Error("a companion in one of two OR branches satisfied the rule")
+	}
+	q = traveler(testutil.And(
+		testutil.Comp("passportExpiry", OpBefore, testutil.VRel("day", 0)),
+		testutil.Or(testutil.Comp("country", OpEquals, testutil.VStr("IN")), testutil.Comp("country", OpEquals, testutil.VStr("US"))),
+	))
 	if err := Validate(q, c); err != nil {
-		t.Errorf("expected no violation with country nested in an OR branch, got: %v", err)
+		t.Errorf("a companion in every OR branch should satisfy the rule, got: %v", err)
 	}
 }
 

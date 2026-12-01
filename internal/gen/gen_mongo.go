@@ -50,27 +50,21 @@ func (g MongoGenerator) Generate(q *ast.Query, c *config.Config, opts GenOptions
 
 	// Filter document.
 	if q.Filter != nil {
-		f, err := mongoCondition(c, q.Filter, now)
+		f, err := mongoCondition(c, pushNot(q.Filter, mongoArrayOf(c)), now)
 		if err != nil {
 			return nil, err
 		}
 		mq.Filter = f
 	}
 
-	// Projection: {physicalField: 1, …}. Empty select => return everything, but
-	// only when the config hides nothing (see projectionFields).
-	if fields, explicit := projectionFields(q, c); explicit {
-		// An empty projection document means "return everything" to Mongo — the
-		// exact opposite of what an empty allow-list intends. Fail instead.
-		if len(fields) == 0 {
-			return nil, fmt.Errorf("generate mongo: no returnable fields: the config marks every field returnable:false, so the projection would be empty")
-		}
-		proj := make(map[string]any, len(fields))
-		for _, name := range fields {
-			proj[c.PhysicalName(name, "mongo")] = 1
-		}
-		mq.Projection = proj
+	// Projection: {physicalField: 1, …}, always (see projectionFields).
+	fields := projectionFields(q, c, func(f string) string { return c.PhysicalName(f, "mongo") })
+	// An empty projection document means "return everything" to Mongo — the exact
+	// opposite of what an empty allow-list intends. Fail instead.
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("generate mongo: no returnable fields: the config marks every field returnable:false, so the projection would be empty")
 	}
+	mq.Projection = mongoProjection(c, fields)
 
 	// Sort keys, order preserved; DESC => -1, everything else => 1.
 	for _, s := range q.Sort {
@@ -85,6 +79,48 @@ func (g MongoGenerator) Generate(q *ast.Query, c *config.Config, opts GenOptions
 	mq.Skip = effectiveOffset(q)
 
 	return &Result{Backend: "mongo", Doc: mq, Warnings: collectIndexWarnings(q, c)}, nil
+}
+
+// mongoProjection builds the inclusion document for fields.
+//
+// A path whose ancestor is also listed is left out: the ancestor already returns
+// it, and Mongo rejects the pair as a path collision. And "_id", which Mongo
+// returns unless told otherwise, is switched off when the config hides it.
+func mongoProjection(c *config.Config, fields []string) map[string]any {
+	listed := make(map[string]bool, len(fields))
+	for _, name := range fields {
+		listed[c.PhysicalName(name, "mongo")] = true
+	}
+	proj := make(map[string]any, len(listed))
+	for path := range listed {
+		covered := false
+		for i := 0; i < len(path); i++ {
+			if path[i] == '.' && listed[path[:i]] {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			proj[path] = 1
+		}
+	}
+	if _, asked := proj["_id"]; !asked {
+		for i := range c.Fields {
+			f := &c.Fields[i]
+			if !f.EffectiveReturnable() && c.PhysicalName(f.Name, "mongo") == "_id" {
+				proj["_id"] = 0
+			}
+		}
+	}
+	return proj
+}
+
+// mongoArrayOf reports which array of sub-documents a field lives in.
+func mongoArrayOf(c *config.Config) func(string) string {
+	return func(field string) string {
+		path, _, _ := c.MongoElemMatch(field)
+		return path
+	}
 }
 
 // mongoCollection resolves the physical collection name, defaulting to the
@@ -147,7 +183,8 @@ func mongoLogical(c *config.Config, cond *ast.Condition, now time.Time) (map[str
 		// the SQL side does not: `NOT (status = $1)` is NULL, not TRUE, for a row
 		// with a NULL status, so the row is excluded. Requiring the field to exist
 		// restores the SQL reading — see mongoExistenceGuard for exactly when it
-		// applies and why NOT over a subtree is left alone.
+		// applies. pushNot has already moved the NOT down to a single comparison,
+		// or to a same-element group, which takes no guard.
 		if guard, ok := mongoExistenceGuard(c, cond.Children[0]); ok {
 			return map[string]any{"$and": []any{nor, guard}}, nil
 		}
@@ -157,35 +194,35 @@ func mongoLogical(c *config.Config, cond *ast.Condition, now time.Time) (map[str
 	}
 }
 
-// mongoExistenceGuard returns the {field: {$exists: true}} document that makes a
+// mongoExistenceGuard returns the {field: {$ne: null}} document that makes a
 // negated predicate agree with SQL's three-valued logic, when one applies.
 //
 // It applies to the negation of a VALUE comparison. In SQL, comparing a NULL
 // column against anything yields NULL, which is not TRUE, so the row is excluded
 // whether or not the comparison is wrapped in NOT. Mongo has no such rule: a
-// missing field simply fails to match, which makes the negation succeed. Adding
-// $exists:true reproduces the SQL answer exactly.
+// missing field simply fails to match, which makes the negation succeed.
+// $ne:null is true only for a field that is present and not null — the exact
+// opposite of isNull — which reproduces the SQL answer. ($exists:true would let
+// through a document that stores an explicit null.)
 //
 // It does NOT apply to:
 //
 //   - isNull / isNotNull, which are about absence and already agree. Requiring
 //     existence under NOT(isNotNull) would wrongly drop documents missing the
 //     field, which SQL counts as NULL and therefore returns.
-//   - a NOT over a logical subtree. There is no single field to require, and
-//     requiring all of them would be wrong in general: SQL's NOT(A AND B) is TRUE
-//     when A is NULL and B is FALSE, so the row comes back even though A's field
-//     is missing. That divergence is documented rather than papered over.
+//   - a NOT over a same-element group, the one logical subtree pushNot leaves
+//     whole. It asks about array elements, not about one field of the document.
 func mongoExistenceGuard(c *config.Config, child *ast.Condition) (map[string]any, bool) {
 	if child == nil || child.Type != ast.CondComparison || ast.IsNullOperator(child.Operator) {
 		return nil, false
 	}
 	// A nested (elemMatch) field is addressed relative to an array element; the
 	// array itself existing says nothing about the element's key, so the guard
-	// would not mean what it says. Leave those to the documented divergence.
+	// would not mean what it says. NOT there reads "no element matches".
 	if _, _, nested := c.MongoElemMatch(child.Field); nested {
 		return nil, false
 	}
-	return map[string]any{c.PhysicalName(child.Field, "mongo"): map[string]any{"$exists": true}}, true
+	return map[string]any{c.PhysicalName(child.Field, "mongo"): map[string]any{"$ne": nil}}, true
 }
 
 // mongoComparison renders one predicate as a {field: expr} document.
@@ -251,7 +288,7 @@ func mongoPredicate(c *config.Config, cond *ast.Condition, field string, now tim
 			}
 			return regexExpr(field, "^"+regexp.QuoteMeta(s)+"$", "i"), nil
 		}
-		return mongoScalarExpr(field, "", scalar, false)
+		return mongoScalarExpr(field, "", scalar)
 	case ast.OpNotEquals:
 		if ci {
 			s, err := mongoString(cond, ast.OpNotEquals)
@@ -259,29 +296,34 @@ func mongoPredicate(c *config.Config, cond *ast.Condition, field string, now tim
 				return nil, err
 			}
 			// Same NULL-semantics correction as the case-sensitive branch below:
-			// $exists:true keeps a missing field from counting as "not equal".
+			// $ne:null keeps a missing or null field from counting as "not equal".
 			return map[string]any{field: map[string]any{
-				"$not":    map[string]any{"$regex": "^" + regexp.QuoteMeta(s) + "$", "$options": "i"},
-				"$exists": true,
+				"$not": map[string]any{"$regex": "^" + regexp.QuoteMeta(s) + "$", "$options": "i"},
+				"$ne":  nil,
 			}}, nil
 		}
 		// $ne alone matches documents that do not carry the field; SQL's
 		// `status <> $1` evaluates to NULL for a NULL status and excludes the row.
-		// $exists:true is what makes the two backends select the same rows from
-		// the same AST — the cross-backend equivalence the library promises.
-		return mongoScalarExpr(field, "$ne", scalar, true)
+		// Listing null as a second excluded value (which Mongo also reads as
+		// "missing") is what makes the two backends select the same rows from the
+		// same AST — the cross-backend equivalence the library promises.
+		v, err := scalar()
+		if err != nil {
+			return nil, err
+		}
+		return expr(field, "$nin", []any{v, nil}), nil
 	case ast.OpGt:
-		return mongoScalarExpr(field, "$gt", scalar, false)
+		return mongoScalarExpr(field, "$gt", scalar)
 	case ast.OpLt:
-		return mongoScalarExpr(field, "$lt", scalar, false)
+		return mongoScalarExpr(field, "$lt", scalar)
 	case ast.OpGte:
-		return mongoScalarExpr(field, "$gte", scalar, false)
+		return mongoScalarExpr(field, "$gte", scalar)
 	case ast.OpLte:
-		return mongoScalarExpr(field, "$lte", scalar, false)
+		return mongoScalarExpr(field, "$lte", scalar)
 	case ast.OpAfter:
-		return mongoScalarExpr(field, "$gte", scalar, false) // inclusive, per design doc
+		return mongoScalarExpr(field, "$gte", scalar) // inclusive, per design doc
 	case ast.OpBefore:
-		return mongoScalarExpr(field, "$lte", scalar, false)
+		return mongoScalarExpr(field, "$lte", scalar)
 	case ast.OpBetween:
 		if cond.Value != nil && cond.Value.Kind == ast.KindPeriod {
 			// Half-open, same as SQL: $lt on the first instant of the next unit.
@@ -326,15 +368,13 @@ func mongoPredicate(c *config.Config, cond *ast.Condition, field string, now tim
 				return nil, err
 			}
 			// Same NULL-semantics correction as the case-sensitive branch below:
-			// a missing field must not count as "none of these".
-			conds = append(conds, map[string]any{field: map[string]any{"$exists": true}})
+			// a missing or null field must not count as "none of these".
+			conds = append(conds, map[string]any{field: map[string]any{"$ne": nil}})
 			return map[string]any{"$and": conds}, nil
 		}
 		// Same NULL-semantics correction as notEquals: $nin matches a missing
 		// field, `NOT IN` does not match a NULL column.
-		return map[string]any{field: map[string]any{
-			"$nin": mongoElems(elems, elemType, vc), "$exists": true,
-		}}, nil
+		return expr(field, "$nin", append(mongoElems(elems, elemType, vc), nil)), nil
 	case ast.OpContainsAll:
 		elems, err := sliceValue("mongo", ast.OpContainsAll, cond.Value, 0)
 		if err != nil {
@@ -350,7 +390,7 @@ func mongoPredicate(c *config.Config, cond *ast.Condition, field string, now tim
 	case ast.OpContains:
 		// Array field: membership. String field: case-insensitive substring.
 		if f, ok := c.FieldByName(cond.Field); ok && f.Type == config.FieldArray {
-			return mongoScalarExpr(field, "", scalar, false)
+			return mongoScalarExpr(field, "", scalar)
 		}
 		// Fold before quoting, so the pattern is built from the physical form.
 		// The "i" option already makes this branch case-blind regardless of the
@@ -387,25 +427,15 @@ func mongoPredicate(c *config.Config, cond *ast.Condition, field string, now tim
 // mongoScalarExpr builds {field: {op: value}} — or {field: value} when op is
 // empty — resolving the operand through render first so a value the generator
 // cannot compile becomes an error rather than a silently wrong document.
-//
-// requireExists adds "$exists": true alongside the operator, which is what makes
-// a negated predicate select the same rows as its SQL counterpart.
-func mongoScalarExpr(field, op string, render func() (any, error), requireExists bool) (map[string]any, error) {
+func mongoScalarExpr(field, op string, render func() (any, error)) (map[string]any, error) {
 	v, err := render()
 	if err != nil {
 		return nil, err
 	}
-	if op == "" && !requireExists {
+	if op == "" {
 		return map[string]any{field: v}, nil
 	}
-	inner := make(map[string]any, 2)
-	if op != "" {
-		inner[op] = v
-	}
-	if requireExists {
-		inner["$exists"] = true
-	}
-	return map[string]any{field: inner}, nil
+	return expr(field, op, v), nil
 }
 
 // mongoString reads a predicate's operand as text, which the pattern-building
@@ -605,7 +635,14 @@ func mergeElemDocs(docs []map[string]any) map[string]any {
 		}
 	}
 	if len(conflicts) > 0 {
-		acc["$and"] = conflicts
+		// A predicate may have brought an $and of its own (a case-insensitive notIn
+		// does). Assigning over it dropped that predicate from the query (BUG-16).
+		// Copied, not appended in place: the slice belongs to the predicate.
+		var all []any
+		if existing, ok := acc["$and"].([]any); ok {
+			all = append(all, existing...)
+		}
+		acc["$and"] = append(all, conflicts...)
 	}
 	return acc
 }
@@ -694,8 +731,7 @@ func mongoScalar(v *ast.Value, declared config.FieldType, now time.Time, vc conf
 		s, _ := v.AsString()
 		return datetime.ParseDate(s), nil
 	case config.FieldNumber:
-		f, _ := v.AsFloat()
-		return f, nil
+		return v.V, nil // the payload itself: a large integer must not pass through float64
 	case config.FieldBoolean:
 		b, _ := v.AsBool()
 		return b, nil

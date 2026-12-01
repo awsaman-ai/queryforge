@@ -76,7 +76,7 @@ func TestScopeInjectsIntoSQL(t *testing.T) {
 
 	r := mustSQL(t, e, userQuery(), Scope{"subscriptionId": "SUB-42"})
 
-	want := "SELECT * FROM orders WHERE (subscriptionId = $1 AND status = $2) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (subscriptionId = $1 AND status = $2) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -122,7 +122,7 @@ func TestScopeMultipleKeysAreOrderedDeterministically(t *testing.T) {
 	}
 
 	// Alphabetical by key: enterpriseId, subscriptionId, userId.
-	want := "SELECT * FROM orders WHERE (enterpriseId = $1 AND subscriptionId = $2 AND userId = $3 AND status = $4) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (enterpriseId = $1 AND subscriptionId = $2 AND userId = $3 AND status = $4) LIMIT 50"
 	if first.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", first.SQL, want)
 	}
@@ -136,7 +136,7 @@ func TestScopeWithoutUserFilter(t *testing.T) {
 
 	r := mustSQL(t, e, NewQuery("Order"), Scope{"subscriptionId": "SUB-42"})
 
-	want := "SELECT * FROM orders WHERE subscriptionId = $1 LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE subscriptionId = $1 LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -148,7 +148,7 @@ func TestScopeListBecomesIn(t *testing.T) {
 
 	r := mustSQL(t, e, NewQuery("Order"), Scope{"enterpriseId": []string{"E-1", "E-2"}})
 
-	want := "SELECT * FROM orders WHERE enterpriseId IN ($1, $2) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE enterpriseId IN ($1, $2) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -306,7 +306,7 @@ func TestScopeNilAndEmptyAreNoOps(t *testing.T) {
 	if base.SQL != empty.SQL {
 		t.Errorf("empty scope changed the query:\n nil: %s\nempty: %s", base.SQL, empty.SQL)
 	}
-	if want := "SELECT * FROM orders WHERE status = $1 LIMIT 50"; base.SQL != want {
+	if want := "SELECT status, created_at, amount, tags FROM orders WHERE status = $1 LIMIT 50"; base.SQL != want {
 		t.Errorf("unscoped SQL changed:\n got: %s\nwant: %s", base.SQL, want)
 	}
 }
@@ -445,7 +445,7 @@ func TestScopeCannotBeEscapedByOR(t *testing.T) {
 
 	r := mustSQL(t, e, q, Scope{"subscriptionId": "SUB-42"})
 
-	want := "SELECT * FROM orders WHERE (subscriptionId = $1 AND (status = $2 OR status = $3)) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (subscriptionId = $1 AND (status = $2 OR status = $3)) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("scope escaped the OR:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -462,7 +462,7 @@ func TestScopeSurvivesNegation(t *testing.T) {
 
 	r := mustSQL(t, e, q, Scope{"subscriptionId": "SUB-42"})
 
-	want := "SELECT * FROM orders WHERE (subscriptionId = $1 AND NOT (status = $2)) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (subscriptionId = $1 AND NOT (status = $2)) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -550,7 +550,7 @@ func TestScopeNarrowsWhenModelFiltersTheSameField(t *testing.T) {
 
 	r := mustSQL(t, e, userQuery(), Scope{"status": "PLACED"})
 
-	want := "SELECT * FROM orders WHERE (status = $1 AND status = $2) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (status = $1 AND status = $2) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}

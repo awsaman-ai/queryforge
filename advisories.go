@@ -3,11 +3,17 @@ package queryforge
 import (
 	"fmt"
 	"reflect"
+	"regexp"
 	"sort"
 	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/awsaman-ai/queryforge/internal/ast"
 	"github.com/awsaman-ai/queryforge/internal/config"
+	"github.com/awsaman-ai/queryforge/internal/datetime"
+	"github.com/awsaman-ai/queryforge/internal/gen"
 )
 
 // Request-level advisories (QA audit 2026-11-20, F3 and P1).
@@ -45,24 +51,34 @@ var mutationVerbs = map[string]bool{
 var politePrefixes = []string{
 	"please ", "kindly ", "can you ", "could you ", "would you ", "will you ",
 	"i want to ", "i would like to ", "i'd like to ", "i need to ", "go ahead and ",
+	"i want you to ", "i would like you to ", "i'd like you to ", "i need you to ",
+	"we need to ", "we should ", "you should ", "make sure to ",
 	"let's ", "lets ", "just ", "now ", "also ",
 }
 
-// mutationVerb returns the write verb a request leads with, or "". Only the
-// opening verb (and one after "then"/"and then") counts: a read question that
-// merely mentions "closed tickets" or "tickets to close" must not warn.
+// clauseBreak separates a request into clauses, each of which may open with a
+// verb of its own: "for every fraud claim in Mumbai, delete it".
+var clauseBreak = regexp.MustCompile(`[,;.!?\n]+|\b(?:and|then|but)\b`)
+
+// actedOn is what follows a verb that is acting on something. Past the opening
+// clause it is required: "show id, update date and bill total" lists columns, and
+// only "update them" or "bill the customer" asks for a change.
+var actedOn = map[string]bool{
+	"it": true, "them": true, "these": true, "those": true, "this": true, "that": true,
+	"all": true, "every": true, "each": true, "the": true, "any": true, "everything": true,
+	"him": true, "her": true, "his": true, "their": true, "its": true,
+}
+
+// hindiImperative follows the verb in a Hinglish command: "delete kar do".
+var hindiImperative = map[string]bool{"kar": true, "karo": true, "kardo": true, "karna": true, "kijiye": true}
+
+// mutationVerb returns a write verb the request gives as an instruction, or "".
+// It must open the request, open a later clause with an object after it, or take
+// a Hinglish auxiliary: a read question that merely mentions "closed tickets" or
+// "tickets to close" must not warn.
 func mutationVerb(text string, extra []string) string {
 	isVerb := func(v string) bool { return mutationVerbs[v] || containsFold(extra, v) }
-	t := strings.ToLower(strings.TrimSpace(text))
-	for changed := true; changed; {
-		changed = false
-		for _, p := range politePrefixes {
-			if strings.HasPrefix(t, p) {
-				t = strings.TrimSpace(strings.TrimPrefix(t, p))
-				changed = true
-			}
-		}
-	}
+	t := stripPolite(strings.ToLower(strings.TrimSpace(text)))
 	if v := firstWord(t); isVerb(v) && !isNounUse(v, t) {
 		return v
 	}
@@ -73,7 +89,32 @@ func mutationVerb(text string, extra []string) string {
 			}
 		}
 	}
+	for _, clause := range clauseBreak.Split(t, -1) {
+		words := strings.Fields(stripPolite(strings.TrimSpace(clause)))
+		if len(words) >= 2 && isVerb(words[0]) && actedOn[words[1]] {
+			return words[0]
+		}
+		for i := 0; i+1 < len(words); i++ {
+			if isVerb(words[i]) && hindiImperative[words[i+1]] {
+				return words[i]
+			}
+		}
+	}
 	return ""
+}
+
+// stripPolite removes leading politeness, repeatedly.
+func stripPolite(t string) string {
+	for changed := true; changed; {
+		changed = false
+		for _, p := range politePrefixes {
+			if strings.HasPrefix(t, p) {
+				t = strings.TrimSpace(strings.TrimPrefix(t, p))
+				changed = true
+			}
+		}
+	}
+	return t
 }
 
 // isNounUse screens the one opening word that is also a common noun in read
@@ -315,20 +356,203 @@ func boundWord(b numBound, lower bool) string {
 	return "at most"
 }
 
-// Cues that fix a relative date's direction in the request text.
+// dateContradictionAdvisories is the date counterpart of the range check above:
+// "filed after June and before March" can never match a row. Relative dates and
+// periods are resolved against now, as the generators will.
+func dateContradictionAdvisories(q *ast.Query, c *config.Config, now time.Time) []string {
+	if q == nil || q.Filter == nil {
+		return nil
+	}
+	type bound struct {
+		t         time.Time
+		exclusive bool
+		set       bool
+	}
+	type span struct{ lo, hi bound }
+	spans := map[string]*span{}
+	var order []string
+
+	// instant resolves one literal; ok is false for anything not a usable date.
+	instant := func(v *ast.Value) (time.Time, bool) {
+		if v.Kind == ast.KindRelativeDate {
+			t, err := gen.ResolveRelative(now, v.Unit, v.Amount)
+			return t, err == nil
+		}
+		s, _ := v.AsString()
+		t, ok := datetime.ParseDate(s).(time.Time)
+		return t, ok
+	}
+	raise := func(sp *span, t time.Time, excl bool) {
+		if !sp.lo.set || t.After(sp.lo.t) || (t.Equal(sp.lo.t) && excl) {
+			sp.lo = bound{t, excl, true}
+		}
+	}
+	lower := func(sp *span, t time.Time, excl bool) {
+		if !sp.hi.set || t.Before(sp.hi.t) || (t.Equal(sp.hi.t) && excl) {
+			sp.hi = bound{t, excl, true}
+		}
+	}
+	var walk func(n *ast.Condition)
+	walk = func(n *ast.Condition) {
+		if n == nil {
+			return
+		}
+		if n.Type == ast.CondLogical {
+			if n.Op == ast.OpAND {
+				for _, ch := range n.Children {
+					if !separateElement(n.Distinct, ch, c) {
+						walk(ch)
+					}
+				}
+			}
+			return
+		}
+		f, ok := c.FieldByName(n.Field)
+		if !ok || f.Type != config.FieldDate || n.Value == nil {
+			return
+		}
+		sp := spans[n.Field]
+		if sp == nil {
+			sp = &span{}
+			spans[n.Field] = sp
+			order = append(order, n.Field)
+		}
+		if n.Operator == ast.OpBetween {
+			if n.Value.Kind == ast.KindPeriod {
+				if start, end, err := gen.ResolvePeriod(now, c, n.Value); err == nil {
+					raise(sp, start, false)
+					lower(sp, end, true)
+				}
+				return
+			}
+			if arr, isList := n.Value.AsSlice(); isList && len(arr) == 2 {
+				lo, ok1 := instant(&ast.Value{Kind: ast.KindDate, V: arr[0]})
+				hi, ok2 := instant(&ast.Value{Kind: ast.KindDate, V: arr[1]})
+				if ok1 && ok2 {
+					raise(sp, lo, false)
+					lower(sp, hi, false)
+				}
+			}
+			return
+		}
+		t, ok := instant(n.Value)
+		if !ok {
+			return
+		}
+		switch n.Operator { // after/before are inclusive, as they compile
+		case ast.OpAfter, ast.OpGte:
+			raise(sp, t, false)
+		case ast.OpGt:
+			raise(sp, t, true)
+		case ast.OpBefore, ast.OpLte:
+			lower(sp, t, false)
+		case ast.OpLt:
+			lower(sp, t, true)
+		}
+	}
+	walk(q.Filter)
+
+	var out []string
+	for _, field := range order {
+		sp := spans[field]
+		if !sp.lo.set || !sp.hi.set {
+			continue
+		}
+		if sp.lo.t.After(sp.hi.t) || (sp.lo.t.Equal(sp.hi.t) && (sp.lo.exclusive || sp.hi.exclusive)) {
+			out = append(out, fmt.Sprintf(
+				"the filter requires %q to be no earlier than %s and no later than %s at once, so it can never match a row — "+
+					"the question may be self-contradictory, or the two dates may be the wrong way round",
+				field, sp.lo.t.Format(time.RFC3339), sp.hi.t.Format(time.RFC3339)))
+		}
+	}
+	return out
+}
+
+// regexMention is a request that asks for pattern matching by name.
+var regexMention = regexp.MustCompile(`(?i)\b(?:regexp?|regular expressions?)\b`)
+
+// regexSyntax is text that is almost certainly a pattern rather than data: a
+// leading anchor, a wildcard run, or an escape class. Weaker signs, such as
+// "[URGENT]" or a trailing "$", are ordinary text and count only when the request
+// also says "regex".
 var (
-	forwardCues = []string{"next ", "upcoming", "coming ", "from now", "tomorrow", "ahead", "in the future", "due in", "within the next", "expiring in", "expire in"}
-	pastCues    = []string{"last ", "past ", "previous", "ago", "yesterday", "recent", "so far", "earlier", "over the last"}
+	regexSyntax = regexp.MustCompile(`^\^|\.[*+]|\\[dDwWsSbB]`)
+	regexMeta   = regexp.MustCompile(`[\^$*+?()\[\]{}|\\]`)
 )
 
+// regexLiteralAdvisories (BUG-09) warns when a regular expression was compiled as
+// plain text. A field that does not allow the regex operator leaves the model
+// with equals or contains, and putting the pattern in one of those asks for rows
+// that literally contain "^VIP.*": the query runs, and finds nothing.
+func regexLiteralAdvisories(text string, q *ast.Query) []string {
+	if q == nil {
+		return nil
+	}
+	asked := regexMention.MatchString(text)
+	var out []string
+	check := func(field string, v any) {
+		s, ok := v.(string)
+		if ok && (regexSyntax.MatchString(s) || asked && regexMeta.MatchString(s)) {
+			out = append(out, fmt.Sprintf(
+				"%q looks like a regular expression, but %q is compared with it as plain text, so the pattern is not "+
+					"applied and the query probably matches nothing — the field may not allow the regex operator", s, field))
+		}
+	}
+	var walk func(n *ast.Condition)
+	walk = func(n *ast.Condition) {
+		if n == nil {
+			return
+		}
+		for _, ch := range n.Children {
+			walk(ch)
+		}
+		if n.Type != ast.CondComparison || n.Value == nil {
+			return
+		}
+		switch n.Operator {
+		case ast.OpEquals, ast.OpNotEquals, ast.OpContains, ast.OpStartsWith, ast.OpEndsWith:
+			check(n.Field, n.Value.V)
+		case ast.OpIn, ast.OpNotIn, ast.OpContainsAny, ast.OpContainsAll:
+			elems, _ := n.Value.AsSlice()
+			for _, e := range elems {
+				check(n.Field, e)
+			}
+		}
+	}
+	walk(q.Filter)
+	return out
+}
+
+// Cues that fix a relative date's direction in the request text, matched as whole
+// words (hasCue).
+var (
+	forwardCues = []string{"next ", "upcoming", "coming ", "from now", "tomorrow", "ahead", "in the future", "due in", "within the next", "expiring in", "expire in"}
+	pastCues    = []string{"last ", "past ", "previous", "ago", "yesterday", "recent", "recently", "so far", "earlier", "over the last"}
+)
+
+// hasCue reports whether any cue appears in t as whole words: "ago" is a cue, the
+// end of "Chicago" is not (BUG-28).
 func hasCue(t string, cues []string) bool {
 	for _, c := range cues {
-		if strings.Contains(t, c) {
-			return true
+		c = strings.TrimSpace(c)
+		for from := 0; ; {
+			i := strings.Index(t[from:], c)
+			if i < 0 {
+				break
+			}
+			start, end := from+i, from+i+len(c)
+			before, _ := utf8.DecodeLastRuneInString(t[:start])
+			after, _ := utf8.DecodeRuneInString(t[end:])
+			if !wordRune(before) && !wordRune(after) {
+				return true
+			}
+			from = end
 		}
 	}
 	return false
 }
+
+func wordRune(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' }
 
 // dateDirectionAdvisories (BUG-04, QA audit v1.3.0) flags a relative-date value
 // that points the opposite way from the request: "expiring next week" compiled

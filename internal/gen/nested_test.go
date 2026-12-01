@@ -300,7 +300,7 @@ func TestNestedFieldsDoNotAffectSQL(t *testing.T) {
 	)
 
 	r := testutil.GenSQL(t, c, q)
-	want := "SELECT * FROM orders WHERE (item_sku = $1 AND item_price > $2) LIMIT 50"
+	want := "SELECT status, address_city, item_sku, item_price, item_width, pay_method, pay_amount FROM orders WHERE (item_sku = $1 AND item_price > $2) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL = %q, want %q", r.SQL, want)
 	}

@@ -52,7 +52,7 @@ func TestTranslatePeriodEndToEnd(t *testing.T) {
 	if !strings.Contains(p.system, "Today (Asia/Kolkata): 2026-09-16") {
 		t.Errorf("prompt did not carry the local date")
 	}
-	if want := "SELECT * FROM orders WHERE (createdAt >= $1 AND createdAt < $2) LIMIT 50"; res.Query.SQL != want {
+	if want := "SELECT status, createdAt FROM orders WHERE (createdAt >= $1 AND createdAt < $2) LIMIT 50"; res.Query.SQL != want {
 		t.Errorf("sql = %s, want %s", res.Query.SQL, want)
 	}
 	if !reflect.DeepEqual(res.Query.Args, []any{wantStart, wantEnd}) {

@@ -194,7 +194,7 @@ func TestRequiredScopeFieldsAcceptsCompleteScope(t *testing.T) {
 
 	r := mustSQL(t, e, userQuery(), Scope{"tenantId": "ACME", "userId": "U-1"})
 
-	want := "SELECT * FROM orders WHERE (tenant_id = $1 AND userId = $2 AND status = $3) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (tenant_id = $1 AND userId = $2 AND status = $3) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -487,7 +487,7 @@ func TestRequiredScopeCannotBeEscapedByOR(t *testing.T) {
 	)
 
 	r := mustSQL(t, e, q, Scope{"tenantId": "ACME"})
-	want := "SELECT * FROM orders WHERE (tenant_id = $1 AND (status = $2 OR status = $3)) LIMIT 50"
+	want := "SELECT status, created_at, amount, tags FROM orders WHERE (tenant_id = $1 AND (status = $2 OR status = $3)) LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("scope must AND over the whole OR group:\n got: %s\nwant: %s", r.SQL, want)
 	}

@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -187,8 +187,9 @@ func (p *AnthropicProvider) roundTrip(ctx context.Context, system, user string, 
 	}
 	defer resp.Body.Close()
 
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
+	data, err := readBody(resp.Body)
+	tooLarge := errors.Is(err, errResponseTooLarge)
+	if err != nil && !tooLarge {
 		return "", p.fail(classifyTransport(ctx, err), resp.StatusCode, "read response: "+err.Error(), err)
 	}
 	if resp.StatusCode/100 != 2 {
@@ -198,6 +199,9 @@ func (p *AnthropicProvider) roundTrip(ctx context.Context, system, user string, 
 		return "", errModelUnreachable(pe)
 	}
 
+	if tooLarge {
+		return "", p.fail(failure.KindBadResponse, resp.StatusCode, tooLargeDetail(), errResponseTooLarge)
+	}
 	var ar anthropicResponse
 	if err := json.Unmarshal(data, &ar); err != nil {
 		return "", p.fail(failure.KindBadResponse, resp.StatusCode, "decode response: "+err.Error(), err)

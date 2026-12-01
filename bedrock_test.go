@@ -63,7 +63,7 @@ func TestEngineTranslatesThroughBedrock(t *testing.T) {
 	if auth != "Bearer bearer-from-the-environment" {
 		t.Errorf("Authorization = %q", auth)
 	}
-	if !strings.HasPrefix(res.Query.SQL, "SELECT * FROM orders WHERE") {
+	if !strings.HasPrefix(res.Query.SQL, "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE") {
 		t.Errorf("SQL = %s", res.Query.SQL)
 	}
 }

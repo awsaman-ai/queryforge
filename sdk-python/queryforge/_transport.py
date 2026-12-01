@@ -386,6 +386,11 @@ def _json_default(obj: Any) -> Any:
     if isinstance(obj, (datetime.datetime, datetime.date)):
         return obj.isoformat()
     if isinstance(obj, decimal.Decimal):
+        # A whole-number Decimal is how database drivers return a NUMERIC id, and
+        # float would round one past 2**53 to a different id. The exponent check
+        # keeps Decimal("1E+999999") from expanding into a million digits.
+        if obj.is_finite() and obj.adjusted() < 40 and obj == obj.to_integral_value():
+            return int(obj)
         return float(obj)
     if isinstance(obj, uuid.UUID):
         return str(obj)

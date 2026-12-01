@@ -45,7 +45,7 @@ func TestPeriodSQL(t *testing.T) {
 	q := testutil.Single(testutil.Comp("createdAt", OpBetween, testutil.VPeriod("day", -1, -1)))
 
 	pg := testutil.GenSQL(t, c, q)
-	if want := "SELECT * FROM orders WHERE (created_at >= $1 AND created_at < $2) LIMIT 50"; pg.SQL != want {
+	if want := "SELECT created_at, status FROM orders WHERE (created_at >= $1 AND created_at < $2) LIMIT 50"; pg.SQL != want {
 		t.Errorf("postgres:\n got %s\nwant %s", pg.SQL, want)
 	}
 	if !reflect.DeepEqual(pg.Args, []any{yesterdayStart, yesterdayEnd}) {
@@ -56,7 +56,7 @@ func TestPeriodSQL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("mysql: %v", err)
 	}
-	if want := "SELECT * FROM orders WHERE (created_at >= ? AND created_at < ?) LIMIT 50"; my.SQL != want {
+	if want := "SELECT created_at, status FROM orders WHERE (created_at >= ? AND created_at < ?) LIMIT 50"; my.SQL != want {
 		t.Errorf("mysql:\n got %s\nwant %s", my.SQL, want)
 	}
 	if !reflect.DeepEqual(my.Args, []any{yesterdayStart, yesterdayEnd}) {

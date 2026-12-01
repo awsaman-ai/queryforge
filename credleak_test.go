@@ -76,7 +76,8 @@ func TestURLSecretsNeverReachErrorsOrEvents(t *testing.T) {
 		"http://user:PASSCANARY99@127.0.0.1:1",
 		"http://127.0.0.1:1/v1?token=QUERYCANARY99",
 	} {
-		c := probeCfg(t, map[string]any{"provider": "custom", "baseURL": base, "model": "m", "apiKey": probeKey, "maxRetries": 0})
+		c := probeCfg(t, map[string]any{"provider": "custom", "baseURL": "http://127.0.0.1:1", "model": "m", "apiKey": probeKey, "maxRetries": 0})
+		c.Model.BaseURL = base // load rejects userinfo; a Config built in Go can still carry it
 		var rec recorder
 		e := New(c)
 		e.SetObserver(rec.observe())

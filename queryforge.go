@@ -9,9 +9,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"github.com/awsaman-ai/queryforge/internal/config"
 	"github.com/awsaman-ai/queryforge/internal/explain"
 	"github.com/awsaman-ai/queryforge/internal/failure"
 	"github.com/awsaman-ai/queryforge/internal/gen"
@@ -241,6 +244,15 @@ func (e *Engine) Translate(ctx context.Context, text, backend string, scope Scop
 		return nil, err
 	}
 
+	// Every attempt, and every model in a fallback chain, sends and bills the whole
+	// question, so an oversized one is refused before the first call.
+	if n, max := utf8.RuneCountInString(text), config.EffectiveMaxQuestionLength(e.config.Policy); max > 0 && n > max {
+		err := fmt.Errorf("%w: the question is %d characters, above the limit of %d (policy.maxQuestionLength)",
+			failure.ErrInvalidRequest, n, max)
+		done(0, OutcomeCallerError, err, nil, nil)
+		return nil, err
+	}
+
 	g, ok := e.registry.Get(backend)
 	if !ok {
 		err := fmt.Errorf("unknown backend %q (registered: %s)", backend, strings.Join(e.registry.Backends(), ", "))
@@ -266,7 +278,8 @@ func (e *Engine) Translate(ctx context.Context, text, backend string, scope Scop
 	var raw string             // most recent raw model output
 	var repairs []RepairRecord // why each rejected attempt was rejected, oldest first
 
-	for attempt := 0; attempt <= e.MaxRepairs; attempt++ {
+	maxRepairs := max(e.MaxRepairs, 0) // negative would mean no attempt at all, not even the first
+	for attempt := 0; attempt <= maxRepairs; attempt++ {
 		ast, r, err := e.planner.Plan(ctx, text, hint)
 		raw = r
 		if err != nil {
@@ -370,7 +383,7 @@ func (e *Engine) Translate(ctx context.Context, text, backend string, scope Scop
 			Query:          res,
 			Explain:        explain.Explain(effective, e.config),
 			Raw:            raw,
-			Warnings:       append(requestAdvisories(withAdvisories(res.Warnings, e.config), text, ast, e.config), qscope.Advisories(filters, e.config)...),
+			Warnings:       append(requestAdvisories(append(withAdvisories(res.Warnings, e.config), e.backendAdvisories()...), text, ast, e.config, e.now()), qscope.Advisories(filters, e.config)...),
 			RepairAttempts: attempt,
 			Repairs:        repairs,
 			Scope:          filters,
@@ -391,17 +404,17 @@ func (e *Engine) Translate(ctx context.Context, text, backend string, scope Scop
 	// unusable output (retry, or switch models).
 	if errors.Is(lastErr, failure.ErrModelOutput) {
 		spent := &TranslateError{
-			Err:     fmt.Errorf("model returned unparseable output on all %d attempt(s); last error: %w", e.MaxRepairs+1, lastErr),
+			Err:     fmt.Errorf("model returned unparseable output on all %d attempt(s); last error: %w", maxRepairs+1, lastErr),
 			Repairs: repairs, Raw: raw,
 		}
-		done(e.MaxRepairs, OutcomeBudgetSpent, spent, nil, filters)
+		done(maxRepairs, OutcomeBudgetSpent, spent, nil, filters)
 		return nil, spent
 	}
 	spent := &TranslateError{
-		Err:     fmt.Errorf("translation failed validation after %d attempt(s); last error: %w", e.MaxRepairs+1, lastErr),
+		Err:     fmt.Errorf("translation failed validation after %d attempt(s); last error: %w", maxRepairs+1, lastErr),
 		Repairs: repairs, Raw: raw,
 	}
-	done(e.MaxRepairs, OutcomeBudgetSpent, spent, nil, filters)
+	done(maxRepairs, OutcomeBudgetSpent, spent, nil, filters)
 	return nil, spent
 }
 
@@ -452,7 +465,8 @@ func (e *Engine) GenerateFrom(ast *Query, backend string, scope Scope) (*Result,
 	res, err := g.Generate(qscope.Apply(ast, filters), e.config, GenOptions{Now: e.now()})
 	if err == nil && res != nil {
 		// BUG-08: surface a scope key that looks like a typo of a declared field.
-		if adv := qscope.Advisories(filters, e.config); len(adv) > 0 {
+		adv := append(e.backendAdvisories(), qscope.Advisories(filters, e.config)...)
+		if len(adv) > 0 {
 			res.Warnings = append(append([]string(nil), res.Warnings...), adv...)
 		}
 	}
@@ -508,10 +522,12 @@ func (e *TranslateError) Unwrap() error { return e.Err }
 
 // requestAdvisories adds the request-level warnings (mutation verb, contradictory
 // filter) to a result's warnings, copying rather than appending in place.
-func requestAdvisories(warnings []string, text string, q *Query, c *Config) []string {
+func requestAdvisories(warnings []string, text string, q *Query, c *Config, now time.Time) []string {
 	extra := mutationAdvisory(text, c.Policy.MutationVerbs)
 	extra = append(extra, contradictionAdvisories(q, c)...)
 	extra = append(extra, rangeContradictionAdvisories(q, c)...)
+	extra = append(extra, dateContradictionAdvisories(q, c, now)...)
+	extra = append(extra, regexLiteralAdvisories(text, q)...)
 	extra = append(extra, dateDirectionAdvisories(text, q)...)
 	extra = append(extra, distinctElementAdvisories(text, q, c)...)
 	if len(extra) == 0 {
@@ -520,6 +536,36 @@ func requestAdvisories(warnings []string, text string, q *Query, c *Config) []st
 	out := make([]string, 0, len(warnings)+len(extra))
 	out = append(out, warnings...)
 	return append(out, extra...)
+}
+
+// backendAdvisories reports names in the config that match no backend this engine
+// has: "postgress" under backends, or "sqll" in a field's mapping. Nothing reads
+// such an entry, so the table or column it was meant to set is silently not used.
+// A warning rather than a load error, because a caller may Register a backend of
+// any name, and only the engine knows which.
+func (e *Engine) backendAdvisories() []string {
+	unknown := map[string]bool{}
+	for id := range e.config.Backends {
+		unknown[id] = true
+	}
+	for i := range e.config.Fields {
+		for id := range e.config.Fields[i].Mapping {
+			unknown[id] = true
+		}
+	}
+	for _, id := range e.registry.Backends() {
+		delete(unknown, id)
+	}
+	if len(unknown) == 0 {
+		return nil
+	}
+	ids := make([]string, 0, len(unknown))
+	for id := range unknown {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	return []string{fmt.Sprintf("the config names backend(s) %s, which this engine does not have (registered: %s); those settings are not used",
+		strings.Join(ids, ", "), strings.Join(e.registry.Backends(), ", "))}
 }
 
 // withAdvisories appends the config's own advisories (today: credentials written

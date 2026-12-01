@@ -116,7 +116,10 @@ func sameElementArrays(cond *ast.Condition, c *config.Config) []string {
 		if n == nil || n.Type != ast.CondLogical {
 			return
 		}
-		if n.Op == ast.OpAND {
+		// A distinct AND matches each child against its own element, so nothing is
+		// grouped at this level (BUG-10). A plain AND nested inside one still is,
+		// and is reported when the walk reaches it.
+		if n.Op == ast.OpAND && !n.Distinct {
 			counts := map[string]int{} // array path -> ANDed predicates on it
 			var order []string         // first-seen order, so output is stable
 			for _, ch := range n.Children {
@@ -279,7 +282,7 @@ func describeValue(op ast.Operator, v *ast.Value) string {
 		elems, _ := v.AsSlice()
 		strs := make([]string, len(elems))
 		for i, e := range elems {
-			strs[i] = fmt.Sprintf("%v", e)
+			strs[i] = fmt.Sprintf("%v", e) // an int64 element prints in full
 		}
 		if op == ast.OpBetween && len(strs) == 2 {
 			return strs[0] + " and " + strs[1]
@@ -298,8 +301,10 @@ func describeScalar(v *ast.Value) string {
 		s, _ := v.AsString()
 		return fmt.Sprintf("%q", s) // quote text so boundaries are clear
 	case ast.KindNumber:
-		f, _ := v.AsFloat()
-		return fmt.Sprintf("%v", f)
+		if v.V == nil {
+			return "0"
+		}
+		return fmt.Sprintf("%v", v.V) // the payload itself: AsFloat would round a large id
 	case ast.KindBoolean:
 		b, _ := v.AsBool()
 		return fmt.Sprintf("%v", b)

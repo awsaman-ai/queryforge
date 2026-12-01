@@ -95,12 +95,20 @@ func (r *Registry) Backends() []string {
 // --- shared helpers used by every generator ---
 
 // effectiveLimit returns the limit to apply: the AST's explicit value, else the
-// config default (0 means "no limit").
+// config default (0 means "no limit"), never above maxLimit.
+//
+// The ceiling is applied here, to the number about to be emitted, and not only
+// in the validator, which sees just a limit the query states: a query that omits
+// the limit, or asks for 0 ("no limit"), must not be the way past it (BUG-13).
 func effectiveLimit(q *ast.Query, c *config.Config) int {
+	lim := c.Defaults.Limit
 	if q.Limit != nil {
-		return *q.Limit
+		lim = *q.Limit
 	}
-	return c.Defaults.Limit
+	if max := c.Defaults.MaxLimit; max > 0 && (lim <= 0 || lim > max) {
+		return max
+	}
+	return lim
 }
 
 // effectiveOffset returns the offset to apply (0 when unset).
@@ -112,35 +120,29 @@ func effectiveOffset(q *ast.Query) int {
 }
 
 // projectionFields returns the logical field names to return: the explicit
-// select list, or all returnable fields when select is empty. The second return
-// value is false when the projection is "everything" (SELECT *).
+// select list, or every returnable field when select is empty.
 //
-// A field marked returnable:false must never reach the caller. The wide form
-// ("SELECT *", or an unprojected Mongo find) would return every physical column
-// including the hidden ones, so it is only safe when the config hides nothing.
-// As soon as one field is non-returnable we emit an explicit allow-list of the
-// returnable fields instead — the config's exclusion has to hold on the default
-// path, not just when the model happens to request a select list.
-func projectionFields(q *ast.Query, c *config.Config) ([]string, bool) {
+// It is always a list, never "everything". SELECT * (or an unprojected Mongo
+// find) returns every physical column, including ones the config marks hidden
+// and ones it never declared at all: a password_hash added to the table next
+// year would be returned by a config that has never heard of it (BUG-20).
+//
+// Two fields can share one physical column; in the default projection it is
+// listed once. An explicit select keeps exactly the columns it asked for.
+func projectionFields(q *ast.Query, c *config.Config, physical func(field string) string) []string {
 	if len(q.Select) > 0 {
-		return q.Select, true // explicit projection (validated against returnable)
+		return q.Select // explicit projection (validated against returnable)
 	}
-
-	// Walk the config in declaration order so the emitted column list is stable.
-	returnable := make([]string, 0, len(c.Fields)) // the allow-list we may emit
-	hidden := false                                // true once any field opts out
-	for _, f := range c.Fields {
-		if f.EffectiveReturnable() {
-			returnable = append(returnable, f.Name)
+	out := make([]string, 0, len(c.Fields))
+	seen := make(map[string]bool, len(c.Fields))
+	for _, f := range c.Fields { // declaration order, so the emitted list is stable
+		if !f.EffectiveReturnable() || seen[physical(f.Name)] {
 			continue
 		}
-		hidden = true
+		seen[physical(f.Name)] = true
+		out = append(out, f.Name)
 	}
-
-	if !hidden {
-		return nil, false // nothing to hide: the backend's "all fields" form is safe
-	}
-	return returnable, true
+	return out
 }
 
 // orderedChildren returns a copy of a logical node's children reordered so that
@@ -263,8 +265,20 @@ func ResolveRelative(now time.Time, unit string, amount int) (time.Time, error) 
 	case "week":
 		return now.AddDate(0, 0, amount*7), nil
 	case "month":
-		return now.AddDate(0, amount, 0), nil
+		return addMonths(now, amount), nil
 	default: // year — IsRelativeUnit has already excluded everything else
-		return now.AddDate(amount, 0, 0), nil
+		return addMonths(now, amount*12), nil
 	}
+}
+
+// addMonths moves t by n calendar months, landing on the target month's last day
+// when it has no such day. time.AddDate normalizes the overflow instead, so one
+// month before 31 March came out as 3 March (BUG-29).
+func addMonths(t time.Time, n int) time.Time {
+	y, m, d := t.Date()
+	first := time.Date(y, m+time.Month(n), 1, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+	if last := first.AddDate(0, 1, -1).Day(); d > last {
+		d = last
+	}
+	return first.AddDate(0, 0, d-1)
 }

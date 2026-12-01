@@ -16,7 +16,8 @@ import java.util.Map;
  *
  * <p>The scope is deliberately small. It parses and emits exactly the JSON subset RFC 8259
  * defines, mapping objects to {@link LinkedHashMap} (insertion-ordered, so a re-serialized
- * request is stable), arrays to {@link List}, numbers to {@link Long} or {@link Double}, and the
+ * request is stable), arrays to {@link List}, numbers to {@link Long} ({@link java.math.BigInteger} past
+ * the long range) or {@link Double}, and the
  * rest to {@link String}, {@link Boolean} and {@code null}. It is not a general-purpose binding
  * library and does not try to be: there is no reflection, no annotations, and no streaming.
  *
@@ -410,6 +411,11 @@ final class Json {
                 return Long.valueOf(text);
             } catch (NumberFormatException e) {
                 try {
+                    if (!floating) {
+                        // An integer past the long range, such as an unsigned 64-bit id. A double
+                        // would round it to a different id.
+                        return new java.math.BigInteger(text);
+                    }
                     return Double.valueOf(text);
                 } catch (NumberFormatException e2) {
                     // The position only, never the token: a config that holds a key where a number was

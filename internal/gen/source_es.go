@@ -1,8 +1,9 @@
 package gen
 
 import (
+	"encoding/json"
 	"fmt"
-	"strconv"
+	"strings"
 	"time"
 
 	"github.com/awsaman-ai/queryforge/internal/ast"
@@ -34,7 +35,27 @@ import (
 // OpenSearch query should target, given the backend's configured source mode.
 // It is a pure function of (q, c, now) — no network, no hidden state — same
 // as everything else a Generator does.
+//
+// Every name is checked on the way out. The config's own names were checked at
+// load, but the entity (the fallback) never was, and it lands in a URL path: an
+// entity of "*" compiled to a search of every index in the cluster (BUG-34).
 func resolveESIndex(q *ast.Query, c *config.Config, backend string, now time.Time) ([]string, config.SourceType, error) {
+	indexes, source, err := lookupESIndex(q, c, backend, now)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, idx := range indexes {
+		// Folded first: an entity is often capitalised, and an alias may be too.
+		// What matters here is that no character changes the request path.
+		if !config.ValidESIndexName(strings.ToLower(idx)) {
+			return nil, "", fmt.Errorf("%s: %q is not a valid index name; set backends.%s.index", backend, idx, backend)
+		}
+	}
+	return indexes, source, nil
+}
+
+// lookupESIndex reads the backend's source mode.
+func lookupESIndex(q *ast.Query, c *config.Config, backend string, now time.Time) ([]string, config.SourceType, error) {
 	bc, ok := c.Backends[backend]
 	if !ok {
 		return []string{q.Entity}, config.SourceDirectIndex, nil
@@ -199,11 +220,10 @@ func patternLiteral(v *ast.Value) (string, bool) {
 		s, ok := v.AsString()
 		return s, ok
 	case ast.KindNumber:
-		f, ok := v.AsFloat()
-		if !ok {
+		if !ast.IsNumber(v.V) {
 			return "", false
 		}
-		return strconv.FormatFloat(f, 'f', -1, 64), true
+		return ast.FormatNumber(v.V), true // exact: this names the index to search
 	default:
 		return "", false // dates go through resolveDateRouting instead
 	}
@@ -251,7 +271,7 @@ func resolveDateRouting(q *ast.Query, c *config.Config, r *config.IndexRouting, 
 		if err != nil {
 			return r.Default, nil //nolint:nilerr // unresolvable: same fallback as an unparsable literal
 		}
-		return expandDatePartitions(start, end.Add(-time.Nanosecond), r.Granularity, r.IndexPattern)
+		return expandDatePartitions(start, end.Add(-time.Nanosecond), r)
 	}
 	if lo, hi, ok := betweenRoutingValue(q, r.Field); ok {
 		start, err := parseRoutingDate(lo)
@@ -262,7 +282,7 @@ func resolveDateRouting(q *ast.Query, c *config.Config, r *config.IndexRouting, 
 		if err != nil {
 			return r.Default, nil //nolint:nilerr
 		}
-		return expandDatePartitions(start, end, r.Granularity, r.IndexPattern)
+		return expandDatePartitions(start, end, r)
 	}
 
 	op, val, ok := singleRoutingValue(q, r.Field)
@@ -273,7 +293,7 @@ func resolveDateRouting(q *ast.Query, c *config.Config, r *config.IndexRouting, 
 	if err != nil {
 		return r.Default, nil //nolint:nilerr
 	}
-	return expandDatePartitions(t, t, r.Granularity, r.IndexPattern)
+	return expandDatePartitions(t, t, r)
 }
 
 // parseRoutingDate parses a between-bound's literal string as an absolute
@@ -302,10 +322,19 @@ func resolveDateValue(v *ast.Value, now time.Time) (time.Time, error) {
 	return t, nil
 }
 
+// maxDatePartitions bounds how many indexes one range may expand to: more than
+// two and a half years of daily partitions.
+const maxDatePartitions = 1000
+
 // expandDatePartitions returns every partition label between start and end
-// inclusive, at the given granularity, each substituted into pattern and
+// inclusive, at the routing's granularity, each substituted into its pattern and
 // validated as a safe index name.
-func expandDatePartitions(start, end time.Time, g config.DateGranularity, pattern string) ([]string, error) {
+//
+// A range wider than maxDatePartitions falls back to Default, like an unbounded
+// one: "between year 1 and year 9999" is bounded only on paper, and by day it
+// built a 111 MB request (BUG-21).
+func expandDatePartitions(start, end time.Time, r *config.IndexRouting) ([]string, error) {
+	g, pattern := r.Granularity, r.IndexPattern
 	if end.Before(start) {
 		start, end = end, start
 	}
@@ -315,6 +344,9 @@ func expandDatePartitions(start, end time.Time, g config.DateGranularity, patter
 	var out []string
 	seen := make(map[string]bool)
 	for t := truncateTo(start, g); !t.After(end); t = step(t) {
+		if len(out) >= maxDatePartitions {
+			return r.Default, nil
+		}
 		name := substituteToken(pattern, token, t.Format(layout))
 		if !config.ValidESIndexName(name) {
 			return nil, fmt.Errorf("elasticsearch: business-rule index %q resolved from a date partition is not a valid index name", name)
@@ -426,15 +458,14 @@ func evalRoutingCondition(q *ast.Query, c *config.Config, cond config.RoutingCon
 	f, _ := c.FieldByName(cond.Field)
 	switch f.Type {
 	case config.FieldNumber:
-		got, ok := val.AsFloat()
-		if !ok {
+		if !ast.IsNumber(val.V) {
 			return false, nil
 		}
-		want, err := strconv.ParseFloat(cond.Value, 64)
-		if err != nil {
-			return false, fmt.Errorf("elasticsearch: routing condition on %q: %w", cond.Field, err)
+		want, ok := ast.NumberFromJSON(json.Number(cond.Value))
+		if !ok || !ast.IsNumber(want) {
+			return false, fmt.Errorf("elasticsearch: routing condition on %q: %q is not a usable number", cond.Field, cond.Value)
 		}
-		return impliesRule(qop, cond.Operator, cmpFloat(got, want)), nil
+		return impliesRule(qop, cond.Operator, ast.CompareNumbers(val.V, want)), nil
 	case config.FieldDate:
 		got, err := resolveDateValue(val, now)
 		if err != nil {
@@ -459,16 +490,6 @@ func evalRoutingCondition(q *ast.Query, c *config.Config, cond config.RoutingCon
 			return false, nil
 		}
 	}
-}
-
-func cmpFloat(a, b float64) int {
-	switch {
-	case a < b:
-		return -1
-	case a > b:
-		return 1
-	}
-	return 0
 }
 
 func cmpTime(a, b time.Time) int {

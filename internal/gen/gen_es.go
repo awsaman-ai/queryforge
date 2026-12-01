@@ -87,25 +87,24 @@ func generateES(backend string, q *ast.Query, c *config.Config, opts GenOptions)
 	}
 
 	if q.Filter != nil {
-		query, err := esCondition(backend, c, q.Filter, now)
+		query, err := esCondition(backend, c, pushNot(q.Filter, esArrayOf(c)), now)
 		if err != nil {
 			return nil, err
 		}
 		esq.Query = query
 	}
 
-	// Projection: same "hide nothing by default, else an explicit allow-list"
-	// rule as every other generator — see projectionFields.
-	if fields, explicit := projectionFields(q, c); explicit {
-		if len(fields) == 0 {
-			return nil, fmt.Errorf("generate %s: no returnable fields: the config marks every field returnable:false, so the projection would be empty", backend)
-		}
-		phys := make([]string, len(fields))
-		for i, name := range fields {
-			phys[i] = c.PhysicalName(name, backend)
-		}
-		esq.Source = phys
+	// Projection: always an explicit allow-list, as in every other generator — see
+	// projectionFields.
+	fields := projectionFields(q, c, func(f string) string { return c.PhysicalName(f, backend) })
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("generate %s: no returnable fields: the config marks every field returnable:false, so the projection would be empty", backend)
 	}
+	phys := make([]string, len(fields))
+	for i, name := range fields {
+		phys[i] = c.PhysicalName(name, backend)
+	}
+	esq.Source = phys
 
 	for _, s := range q.Sort {
 		order := "asc"
@@ -119,6 +118,16 @@ func generateES(backend string, q *ast.Query, c *config.Config, opts GenOptions)
 	esq.From = effectiveOffset(q)
 
 	return &Result{Backend: backend, Doc: esq, Warnings: collectIndexWarnings(q, c)}, nil
+}
+
+// esArrayOf reports which nested object/array a field lives in.
+func esArrayOf(c *config.Config) func(string) string {
+	return func(field string) string {
+		if f, ok := c.FieldByName(field); ok {
+			return f.NestedPath
+		}
+		return ""
+	}
 }
 
 // esExactPath is the physical path used by every operator except `contains`:
@@ -194,9 +203,9 @@ func esLogical(backend string, c *config.Config, cond *ast.Condition, now time.T
 		// A bare must_not matches a document that lacks the field entirely,
 		// where SQL's `NOT (status = $1)` evaluates to NULL for a NULL column
 		// and excludes the row. Requiring the field to exist restores that
-		// reading — see esExistenceGuard for exactly when it applies and why
-		// a NOT over a logical subtree is left alone, mirroring
-		// mongoExistenceGuard in gen_mongo.go for the identical reason.
+		// reading — see esExistenceGuard for exactly when it applies. pushNot has
+		// already moved the NOT down to a single comparison, or to a same-element
+		// group, which takes no guard.
 		if guard, ok := esExistenceGuard(backend, c, cond.Children[0]); ok {
 			boolQ["filter"] = []any{guard}
 		}
@@ -211,7 +220,7 @@ func esLogical(backend string, c *config.Config, cond *ast.Condition, now time.T
 // See mongoExistenceGuard for the full rationale; this is the same rule.
 //
 // It does not apply to isNull/isNotNull (already about absence), a NOT over a
-// logical subtree (no single field to require), or a nested field (the
+// same-element group (about elements, not one field), or a nested field (the
 // nested object existing says nothing about the leaf inside it).
 func esExistenceGuard(backend string, c *config.Config, child *ast.Condition) (map[string]any, bool) {
 	if child == nil || child.Type != ast.CondComparison || ast.IsNullOperator(child.Operator) {
@@ -415,7 +424,9 @@ func esComparison(backend string, c *config.Config, cond *ast.Condition, now tim
 		return esTerms(exact, esElems(elems, elemType, vc), ci), nil
 	case ast.OpContains:
 		// Array field: membership (same reading as equality on a multi-valued
-		// field). String field: full-text match against the analyzed path.
+		// field). String field: the words as a phrase, against the analyzed path.
+		// Not "match", which is an OR: "kitchen fire" matched every document that
+		// mentioned either word (BUG-22).
 		if f, ok := c.FieldByName(cond.Field); ok && f.Type == config.FieldArray {
 			v, err := scalar()
 			if err != nil {
@@ -427,7 +438,7 @@ func esComparison(backend string, c *config.Config, cond *ast.Condition, now tim
 		if err != nil {
 			return nil, err
 		}
-		return map[string]any{"match": map[string]any{text: config.ApplyCase(vc, s)}}, nil
+		return map[string]any{"match_phrase": map[string]any{text: config.ApplyCase(vc, s)}}, nil
 	case ast.OpStartsWith:
 		s, err := esString(cond, ast.OpStartsWith)
 		if err != nil {
@@ -562,8 +573,7 @@ func esValue(v *ast.Value, declared config.FieldType, now time.Time, vc config.V
 		}
 		return s, nil
 	case config.FieldNumber:
-		f, _ := v.AsFloat()
-		return f, nil
+		return v.V, nil // the payload itself: a large integer must not pass through float64
 	case config.FieldBoolean:
 		b, _ := v.AsBool()
 		return b, nil

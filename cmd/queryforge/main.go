@@ -187,6 +187,9 @@ func decodeRequest(data []byte) (*Request, *Response) {
 	// failure mode this protocol could have, because nothing in the output looks
 	// wrong.
 	dec.DisallowUnknownFields()
+	// Scope values decode into an any, where the default is float64: a 64-bit
+	// tenant id would be rounded to a neighbouring tenant before the engine saw it.
+	dec.UseNumber()
 	if err := dec.Decode(&req); err != nil {
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) {

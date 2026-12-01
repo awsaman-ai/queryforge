@@ -28,9 +28,10 @@ type sqlDialect struct {
 	// arrayOverlap and arrayContains render the two array predicates against a
 	// list of already-bound placeholders. Postgres has native array operators;
 	// MySQL has JSON functions with the arguments the other way round, so this
-	// has to be a function rather than an operator token.
-	arrayOverlap  func(field string, phs []string) string
-	arrayContains func(field string, phs []string) string
+	// has to be a function rather than an operator token. itemType is the field's
+	// declared element type.
+	arrayOverlap  func(field string, phs []string, itemType config.FieldType) string
+	arrayContains func(field string, phs []string, itemType config.FieldType) string
 
 	// bindArrayWhole is true for a dialect that binds an array predicate's
 	// operand as ONE argument (a JSON document) rather than as one placeholder
@@ -45,12 +46,33 @@ var postgresDialect = sqlDialect{
 	quoter:      identifier.IdentQuoter{Open: `"`, Close: `"`},
 	placeholder: func(n int) string { return fmt.Sprintf("$%d", n) },
 	regexOp:     "~",
-	arrayOverlap: func(field string, phs []string) string {
-		return fmt.Sprintf("%s && ARRAY[%s]", field, strings.Join(phs, ", "))
+	arrayOverlap: func(field string, phs []string, t config.FieldType) string {
+		return postgresArrayOp(field, "&&", phs, t)
 	},
-	arrayContains: func(field string, phs []string) string {
-		return fmt.Sprintf("%s @> ARRAY[%s]", field, strings.Join(phs, ", "))
+	arrayContains: func(field string, phs []string, t config.FieldType) string {
+		return postgresArrayOp(field, "@>", phs, t)
 	},
+}
+
+// postgresArrayOp renders an array predicate with operands Postgres can resolve.
+//
+// A bare ARRAY[$1, $2] is text[], and there is no operator between text[] and,
+// say, integer[], so every array of numbers, booleans or dates failed to run
+// (BUG-26). The config says "number" but not which numeric type the column is,
+// and the operators need identical element types on both sides, so the column is
+// cast along with the operand. That costs a GIN index on such a column; text
+// arrays, the usual case for one, are left exactly as they were.
+func postgresArrayOp(field, op string, phs []string, t config.FieldType) string {
+	cast := ""
+	switch t {
+	case config.FieldNumber:
+		cast = "::numeric[]"
+	case config.FieldDate:
+		cast = "::timestamptz[]"
+	case config.FieldBoolean: // only one boolean type, so the column needs no cast
+		return fmt.Sprintf("%s %s ARRAY[%s]::boolean[]", field, op, strings.Join(phs, ", "))
+	}
+	return fmt.Sprintf("%s%s %s ARRAY[%s]%s", field, cast, op, strings.Join(phs, ", "), cast)
 }
 
 // mysqlDialect targets MySQL 8.0+ (and MariaDB 10.5+ for everything except the
@@ -70,10 +92,10 @@ var mysqlDialect = sqlDialect{
 	quoter:      identifier.IdentQuoter{Open: "`", Close: "`"},
 	placeholder: func(int) string { return "?" },
 	regexOp:     "REGEXP",
-	arrayOverlap: func(field string, phs []string) string {
+	arrayOverlap: func(field string, phs []string, _ config.FieldType) string {
 		return fmt.Sprintf("JSON_OVERLAPS(%s, CAST(%s AS JSON))", field, phs[0])
 	},
-	arrayContains: func(field string, phs []string) string {
+	arrayContains: func(field string, phs []string, _ config.FieldType) string {
 		return fmt.Sprintf("JSON_CONTAINS(%s, CAST(%s AS JSON))", field, phs[0])
 	},
 	bindArrayWhole: true,
@@ -119,26 +141,23 @@ func generateSQL(d sqlDialect, q *ast.Query, c *config.Config, opts GenOptions) 
 	var sb strings.Builder // the statement text
 	sb.WriteString("SELECT ")
 
-	// Projection: explicit select list (mapped to physical columns) or "*".
-	if fields, explicit := projectionFields(q, c); explicit {
-		// An empty allow-list would render "SELECT  FROM t" — invalid SQL. It
-		// means the config marks every field non-returnable, so there is no
-		// query to build; say so rather than emitting a broken statement.
-		if len(fields) == 0 {
-			return nil, fmt.Errorf("generate %s: no returnable fields: the config marks every field returnable:false, so the projection would be empty", d.backend)
-		}
-		cols := make([]string, len(fields))
-		for i, f := range fields {
-			col, err := b.ident(sqlPhysicalName(c, f, d.backend))
-			if err != nil {
-				return nil, err
-			}
-			cols[i] = col
-		}
-		sb.WriteString(strings.Join(cols, ", "))
-	} else {
-		sb.WriteString("*")
+	// Projection: the select list, or every returnable field, as physical columns.
+	fields := projectionFields(q, c, func(f string) string { return sqlPhysicalName(c, f, d.backend) })
+	// An empty allow-list would render "SELECT  FROM t" — invalid SQL. It means
+	// the config marks every field non-returnable, so there is no query to build;
+	// say so rather than emitting a broken statement.
+	if len(fields) == 0 {
+		return nil, fmt.Errorf("generate %s: no returnable fields: the config marks every field returnable:false, so the projection would be empty", d.backend)
 	}
+	cols := make([]string, len(fields))
+	for i, f := range fields {
+		col, err := b.ident(sqlPhysicalName(c, f, d.backend))
+		if err != nil {
+			return nil, err
+		}
+		cols[i] = col
+	}
+	sb.WriteString(strings.Join(cols, ", "))
 
 	table, err := b.ident(sqlTable(q, c, d.backend)) // physical table name
 	if err != nil {
@@ -386,9 +405,9 @@ func (b *sqlBuilder) comparison(c *config.Config, cond *ast.Condition) (string, 
 	case ast.OpContains:
 		return b.contains(c, field, cond, vc, ci)
 	case ast.OpContainsAny:
-		return b.arrayOp(field, ast.OpContainsAny, b.dialect.arrayOverlap, cond.Value, vc)
+		return b.arrayOp(field, ast.OpContainsAny, b.dialect.arrayOverlap, cond.Value, dt, vc)
 	case ast.OpContainsAll:
-		return b.arrayOp(field, ast.OpContainsAll, b.dialect.arrayContains, cond.Value, vc)
+		return b.arrayOp(field, ast.OpContainsAll, b.dialect.arrayContains, cond.Value, dt, vc)
 	default:
 		return "", fmt.Errorf("%s: unsupported operator %q", b.dialect.backend, cond.Operator)
 	}
@@ -489,7 +508,7 @@ func (b *sqlBuilder) inList(field, keyword string, op ast.Operator, v *ast.Value
 // arrayOp renders the dialect's array predicate against the bound elements —
 // "tags @> ARRAY[$1, $2]" on Postgres, "JSON_CONTAINS(tags, CAST(? AS JSON))"
 // on MySQL.
-func (b *sqlBuilder) arrayOp(field string, op ast.Operator, render func(string, []string) string, v *ast.Value, vc config.ValueCase) (string, error) {
+func (b *sqlBuilder) arrayOp(field string, op ast.Operator, render func(string, []string, config.FieldType) string, v *ast.Value, itemType config.FieldType, vc config.ValueCase) (string, error) {
 	elems, err := sliceValue(b.dialect.backend, op, v, 0)
 	if err != nil {
 		return "", err
@@ -504,14 +523,14 @@ func (b *sqlBuilder) arrayOp(field string, op ast.Operator, render func(string, 
 		if err != nil {
 			return "", fmt.Errorf("%s: cannot encode array operand: %w", b.dialect.backend, err)
 		}
-		return render(field, []string{b.bind(string(doc))}), nil
+		return render(field, []string{b.bind(string(doc))}, itemType), nil
 	}
 
 	phs := make([]string, len(elems))
 	for i, e := range elems {
 		phs[i] = b.bind(e)
 	}
-	return render(field, phs), nil
+	return render(field, phs, itemType), nil
 }
 
 // like renders a LIKE predicate, wrapping the bound value with the given
@@ -528,13 +547,30 @@ func (b *sqlBuilder) like(field, pre, post string, v *ast.Value, vc config.Value
 	if !ok {
 		return "", fmt.Errorf("%s: LIKE requires a string value on %s", b.dialect.backend, field)
 	}
-	pattern := pre + config.ApplyCase(vc, s) + post
+	literal, escape := escapeLike(config.ApplyCase(vc, s))
+	pattern := pre + literal + post
 	if ci && b.dialect.backend == postgresDialect.backend {
 		// Postgres's own case-insensitive LIKE. Equivalent to folding both
 		// sides through LOWER(), without needing to touch the column.
-		return fmt.Sprintf("%s ILIKE %s", field, b.bind(pattern)), nil
+		return fmt.Sprintf("%s ILIKE %s%s", field, b.bind(pattern), escape), nil
 	}
-	return fmt.Sprintf("%s LIKE %s", foldColumn(field, ci), b.bind(foldArg(pattern, ci))), nil
+	return fmt.Sprintf("%s LIKE %s%s", foldColumn(field, ci), b.bind(foldArg(pattern, ci)), escape), nil
+}
+
+// escapeLike makes a value match itself inside a LIKE pattern, returning the
+// ESCAPE clause that goes with it. Unescaped, a "%" or "_" in the user's text is
+// a wildcard ("startsWith 'a_b'" also found "axb"), and a trailing backslash is
+// an error on Postgres (BUG-17).
+//
+// The escape character is "!", stated explicitly. Backslash is the default on
+// both dialects, but how to write one in a string literal depends on a MySQL
+// server setting. A value with nothing to escape needs no clause and keeps the
+// plain statement.
+func escapeLike(s string) (literal, clause string) {
+	if !strings.ContainsAny(s, `%_\`) {
+		return s, ""
+	}
+	return strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(s), " ESCAPE '!'"
 }
 
 // contains behaves differently by field type: array membership uses the
@@ -542,7 +578,8 @@ func (b *sqlBuilder) like(field, pre, post string, v *ast.Value, vc config.Value
 func (b *sqlBuilder) contains(c *config.Config, field string, cond *ast.Condition, vc config.ValueCase, ci bool) (string, error) {
 	if f, ok := c.FieldByName(cond.Field); ok && f.Type == config.FieldArray {
 		// The bound literal is one element, so it is read as the item type.
-		arg, err := b.value(cond.Value, valuetype.ScalarTypeOf(f), vc)
+		itemType := valuetype.ScalarTypeOf(f)
+		arg, err := b.value(cond.Value, itemType, vc)
 		if err != nil {
 			return "", err
 		}
@@ -551,9 +588,9 @@ func (b *sqlBuilder) contains(c *config.Config, field string, cond *ast.Conditio
 			if err != nil {
 				return "", fmt.Errorf("%s: cannot encode array operand: %w", b.dialect.backend, err)
 			}
-			return b.dialect.arrayContains(field, []string{b.bind(string(doc))}), nil
+			return b.dialect.arrayContains(field, []string{b.bind(string(doc))}, itemType), nil
 		}
-		return b.dialect.arrayContains(field, []string{b.bind(arg)}), nil
+		return b.dialect.arrayContains(field, []string{b.bind(arg)}, itemType), nil
 	}
 	return b.like(field, "%", "%", cond.Value, vc, ci) // %value% substring match
 }
@@ -592,11 +629,10 @@ func (b *sqlBuilder) value(v *ast.Value, declared config.FieldType, vc config.Va
 		}
 		return s, nil
 	case config.FieldNumber:
-		f, ok := v.AsFloat()
-		if !ok {
+		if !ast.IsNumber(v.V) {
 			return nil, fmt.Errorf("%s: number value is not numeric", b.dialect.backend)
 		}
-		return f, nil
+		return v.V, nil // the payload itself: a large integer must not pass through float64
 	case config.FieldBoolean:
 		bb, ok := v.AsBool()
 		if !ok {

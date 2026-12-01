@@ -47,18 +47,9 @@ func Check(filter *ast.Condition, c *config.Config) *PolicyViolationError {
 	if len(c.Policy.Requires) == 0 || filter == nil {
 		return nil
 	}
-	used := filterFieldOperators(filter)
-
 	for _, rule := range c.Policy.Requires {
-		ops, triggered := used[rule.When.Field]
-		if !triggered {
+		if satisfied(filter, rule, false, false) {
 			continue
-		}
-		if len(rule.When.Operators) > 0 && !anyOperatorIn(ops, rule.When.Operators) {
-			continue // this field was filtered, but not with a triggering operator
-		}
-		if anyFieldIn(used, rule.RequireAlsoOneOf) {
-			continue // satisfied — at least one required companion field is present
 		}
 		return &PolicyViolationError{
 			Field:            rule.When.Field,
@@ -80,48 +71,107 @@ func policyMessage(r config.FieldRequirement) string {
 		r.When.Field, strings.Join(r.RequireAlsoOneOf, ", "))
 }
 
-// filterFieldOperators walks a filter tree and collects, for every field it
-// compares, the set of operators used against it anywhere in the tree — AND,
-// OR, NOT, or nested, since a rule cares only "was this field filtered at
-// all", not where.
-func filterFieldOperators(cond *ast.Condition) map[string]map[ast.Operator]bool {
-	used := make(map[string]map[ast.Operator]bool)
-	var walk func(*ast.Condition)
-	walk = func(c *ast.Condition) {
-		if c == nil {
-			return
-		}
-		if c.Type == ast.CondComparison {
-			if used[c.Field] == nil {
-				used[c.Field] = make(map[ast.Operator]bool)
+// satisfied reports whether every predicate in n that triggers rule also has a
+// companion constraining the same rows.
+//
+// Being mentioned somewhere in the filter is not enough (BUG-19): in
+// "notes contains x OR filed_at >= d" the date does not limit the notes search
+// at all. A companion counts for a trigger only when both must hold together,
+// which means it sits beside the trigger under a conjunction, on the path from
+// the root. covered carries that fact down the tree.
+//
+// negated tracks whether n sits under an odd number of NOTs, where De Morgan
+// makes an OR the conjunction and an AND the disjunction.
+func satisfied(n *ast.Condition, rule config.FieldRequirement, negated, covered bool) bool {
+	if n == nil || covered {
+		return true
+	}
+	if n.Type == ast.CondComparison {
+		return !triggers(n, rule)
+	}
+	if n.Op == ast.OpNOT {
+		negated = !negated
+	}
+	conj := isConjunction(n, negated)
+	for i, child := range n.Children {
+		beside := false
+		if conj {
+			for j, sibling := range n.Children {
+				if j != i && constrains(sibling, rule.RequireAlsoOneOf, negated) {
+					beside = true
+					break
+				}
 			}
-			used[c.Field][c.Operator] = true
-			return
 		}
-		for _, child := range c.Children {
-			walk(child)
+		if !satisfied(child, rule, negated, beside) {
+			return false
 		}
 	}
-	walk(cond)
-	return used
+	return true
 }
 
-// anyOperatorIn reports whether any of ops appears in used.
-func anyOperatorIn(used map[ast.Operator]bool, ops []string) bool {
-	for _, op := range ops {
-		if used[ast.Operator(op)] {
+// triggers reports whether one comparison switches the rule on.
+func triggers(n *ast.Condition, rule config.FieldRequirement) bool {
+	if n.Field != rule.When.Field {
+		return false
+	}
+	if len(rule.When.Operators) == 0 {
+		return true
+	}
+	for _, op := range rule.When.Operators {
+		if n.Operator == ast.Operator(op) {
 			return true
 		}
 	}
 	return false
 }
 
-// anyFieldIn reports whether any of fields was filtered at all (any operator).
-func anyFieldIn(used map[string]map[ast.Operator]bool, fields []string) bool {
-	for _, f := range fields {
-		if _, ok := used[f]; ok {
-			return true
+// constrains reports whether every row n can match is limited by a value
+// comparison on one of fields: any child of a conjunction will do, but every
+// branch of a disjunction must. isNull/isNotNull say only whether a value is
+// there, which limits nothing, so they never count.
+func constrains(n *ast.Condition, fields []string, negated bool) bool {
+	if n == nil {
+		return false
+	}
+	if n.Type == ast.CondComparison {
+		if ast.IsNullOperator(n.Operator) {
+			return false
+		}
+		for _, f := range fields {
+			if n.Field == f {
+				return true
+			}
+		}
+		return false
+	}
+	if len(n.Children) == 0 {
+		return false
+	}
+	if n.Op == ast.OpNOT {
+		negated = !negated
+	}
+	if isConjunction(n, negated) {
+		for _, ch := range n.Children {
+			if constrains(ch, fields, negated) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, ch := range n.Children {
+		if !constrains(ch, fields, negated) {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+// isConjunction reports whether a logical node requires all of its children at
+// once, given how many NOTs enclose it.
+func isConjunction(n *ast.Condition, negated bool) bool {
+	if negated {
+		return n.Op == ast.OpOR
+	}
+	return n.Op == ast.OpAND
 }

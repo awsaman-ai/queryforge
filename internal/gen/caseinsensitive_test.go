@@ -151,7 +151,7 @@ func TestCaseInsensitiveDefaultOffLeavesPostgresUnchanged(t *testing.T) {
 	q := NewQuery("Order")
 	q.Filter = testutil.Comp("note", OpEquals, testutil.VStr("Fragile"))
 	r := testutil.GenSQL(t, c, q)
-	if r.SQL != "SELECT * FROM orders WHERE note = $1 LIMIT 50" {
+	if r.SQL != "SELECT color, note, status FROM orders WHERE note = $1 LIMIT 50" {
 		t.Errorf("sql = %q, want an untouched equality", r.SQL)
 	}
 	if r.Args[0] != "Fragile" {
@@ -220,7 +220,7 @@ func TestCaseInsensitiveMongoNotEquals(t *testing.T) {
 	q := NewQuery("Order")
 	q.Filter = testutil.Comp("color", OpNotEquals, testutil.VStr("Black"))
 	got := testutil.FilterJSON(t, testutil.GenMongo(t, c, q))
-	want := `{"color":{"$exists":true,"$not":{"$options":"i","$regex":"^Black$"}}}`
+	want := `{"color":{"$ne":null,"$not":{"$options":"i","$regex":"^Black$"}}}`
 	if got != want {
 		t.Errorf("filter = %s, want %s", got, want)
 	}
@@ -242,7 +242,7 @@ func TestCaseInsensitiveMongoNotIn(t *testing.T) {
 	q := NewQuery("Order")
 	q.Filter = testutil.Comp("color", OpNotIn, testutil.VArr("Black", "White"))
 	got := testutil.FilterJSON(t, testutil.GenMongo(t, c, q))
-	want := `{"$and":[{"color":{"$not":{"$options":"i","$regex":"^Black$"}}},{"color":{"$not":{"$options":"i","$regex":"^White$"}}},{"color":{"$exists":true}}]}`
+	want := `{"$and":[{"color":{"$not":{"$options":"i","$regex":"^Black$"}}},{"color":{"$not":{"$options":"i","$regex":"^White$"}}},{"color":{"$ne":null}}]}`
 	if got != want {
 		t.Errorf("filter = %s, want %s", got, want)
 	}

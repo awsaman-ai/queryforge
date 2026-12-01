@@ -7,9 +7,11 @@
 package validate
 
 import (
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/awsaman-ai/queryforge/internal/ast"
 	"github.com/awsaman-ai/queryforge/internal/config"
@@ -62,10 +64,11 @@ const (
 	CodeValueOutOfBounds ErrCode = "value_out_of_bounds" // outside validators.min/max
 	CodeValueRequired    ErrCode = "value_required"      // operator needs a value, none given
 	CodeValueNotAllowed  ErrCode = "value_not_allowed"   // operator takes no value, one was given
+	CodeInvalidValue     ErrCode = "invalid_value"       // the value holds a character no backend stores (NUL)
 
 	// Paging and ordering.
 	CodeInvalidSortDir ErrCode = "invalid_sort_direction" // dir is neither ASC nor DESC
-	CodeInvalidPaging  ErrCode = "invalid_paging"         // negative limit or offset
+	CodeInvalidPaging  ErrCode = "invalid_paging"         // negative limit or offset, or a limit of zero
 	CodeLimitTooLarge  ErrCode = "limit_too_large"        // limit above defaults.maxLimit
 )
 
@@ -214,10 +217,15 @@ func Validate(q *ast.Query, c *config.Config) error {
 	}
 
 	// Validate paging: negative windows are nonsensical; a limit above the
-	// configured ceiling is rejected outright.
+	// configured ceiling is rejected outright. A limit of 0 reads as "no rows" and
+	// compiled as "every row", so it has no safe meaning (BUG-13).
 	if q.Limit != nil && *q.Limit < 0 {
 		errs = append(errs, &ValidationError{Code: CodeInvalidPaging, Path: "limit",
 			Message: fmt.Sprintf("limit %d must not be negative", *q.Limit)})
+	}
+	if q.Limit != nil && *q.Limit == 0 {
+		errs = append(errs, &ValidationError{Code: CodeInvalidPaging, Path: "limit",
+			Message: "limit must be at least 1; omit it to use the default"})
 	}
 	if q.Offset != nil && *q.Offset < 0 {
 		errs = append(errs, &ValidationError{Code: CodeInvalidPaging, Path: "offset",
@@ -466,27 +474,38 @@ func ValidateArrayValue(c *config.Config, path string, f *config.Field, elemType
 			}
 		}
 		if elemType == config.FieldNumber { // numeric elements honor min/max validators
-			if n, ok := e.(float64); ok {
-				errs = append(errs, checkNumericBounds(f, path, n)...)
+			if ast.IsNumber(e) {
+				errs = append(errs, checkNumericBounds(f, path, e)...)
 			}
 		}
 		if s, ok := e.(string); ok { // one long element is as costly as one long scalar
-			errs = append(errs, checkValueLength(c, fmt.Sprintf("%s.value[%d]", path, i), cond.Field, s)...)
+			errs = append(errs, checkText(c, fmt.Sprintf("%s.value[%d]", path, i), cond.Field, s)...)
 		}
 	}
 	return errs
 }
 
-// checkValueLength bounds a single string literal. An unbounded string travels
-// into a bound argument, which is safe, but it is still one request asking the
-// database to compare against a megabyte.
-func checkValueLength(c *config.Config, path, field, s string) ValidationErrors {
-	max := config.EffectiveMaxValueLength(c.Policy)
-	if max <= 0 || len(s) <= max {
-		return nil
+// checkText bounds a single string literal. An unbounded string travels into a
+// bound argument, which is safe, but it is still one request asking the database
+// to compare against a megabyte. The limit counts characters, not bytes: in UTF-8
+// a Hindi character is three bytes (BUG-30).
+//
+// A NUL is refused too. Postgres cannot store one and fails the whole query, so
+// no value containing one was ever going to match (BUG-35).
+func checkText(c *config.Config, path, field, s string) ValidationErrors {
+	var errs ValidationErrors
+	if strings.ContainsRune(s, 0) {
+		errs = append(errs, &ValidationError{Code: CodeInvalidValue, Path: path, Field: field,
+			Message: "value contains a NUL character"})
 	}
-	return ValidationErrors{{Code: CodeValueTooLong, Path: path, Field: field,
-		Message: fmt.Sprintf("value is %d characters, above the limit of %d", len(s), max)}}
+	max := config.EffectiveMaxValueLength(c.Policy)
+	if max > 0 && len(s) > max { // bytes first: no string has more characters than bytes
+		if n := utf8.RuneCountInString(s); n > max {
+			errs = append(errs, &ValidationError{Code: CodeValueTooLong, Path: path, Field: field,
+				Message: fmt.Sprintf("value is %d characters, above the limit of %d", n, max)})
+		}
+	}
+	return errs
 }
 
 // ValidateScalarValue checks operators whose value is a single scalar.
@@ -520,12 +539,12 @@ func ValidateScalarValue(c *config.Config, path string, f *config.Field, elemTyp
 		}
 	}
 	if elemType == config.FieldNumber { // numeric scalar honors min/max validators
-		if n, ok := v.AsFloat(); ok {
-			errs = append(errs, checkNumericBounds(f, path, n)...)
+		if ast.IsNumber(v.V) {
+			errs = append(errs, checkNumericBounds(f, path, v.V)...)
 		}
 	}
 	if s, ok := v.AsString(); ok { // bound the literal's size
-		errs = append(errs, checkValueLength(c, path, f.Name, s)...)
+		errs = append(errs, checkText(c, path, f.Name, s)...)
 	}
 	return errs
 }
@@ -608,8 +627,7 @@ func scalarKindOK(t config.FieldType, v *ast.Value) bool {
 		_, ok := v.V.(string)
 		return ok
 	case config.FieldNumber:
-		_, ok := v.V.(float64) // JSON decodes every number as float64
-		return ok
+		return ast.IsNumber(v.V) // float64, or int64/uint64 when a float64 is inexact
 	case config.FieldBoolean:
 		_, ok := v.V.(bool)
 		return ok
@@ -645,8 +663,10 @@ func describePayload(v *ast.Value) string {
 			return fmt.Sprintf("date %q", p)
 		}
 		return fmt.Sprintf("text %q", p)
-	case float64:
-		return fmt.Sprintf("number %g", p)
+	case float64, int64, uint64:
+		return fmt.Sprintf("number %v", p)
+	case json.Number: // too large to hold exactly (ast.exactNumbers)
+		return fmt.Sprintf("number %s, which is too large to represent exactly,", p)
 	case bool:
 		return fmt.Sprintf("boolean %t", p)
 	case []any:
@@ -659,7 +679,7 @@ func describePayload(v *ast.Value) string {
 }
 
 // elementKindOK reports whether a raw JSON array element matches a scalar type.
-// JSON decodes numbers as float64, strings as string, booleans as bool.
+// See ast/number.go for how numbers decode.
 func elementKindOK(t config.FieldType, e any) bool {
 	switch t {
 	case config.FieldString, config.FieldEnum:
@@ -671,8 +691,7 @@ func elementKindOK(t config.FieldType, e any) bool {
 		s, ok := e.(string)
 		return ok && datetime.IsDateString(s)
 	case config.FieldNumber:
-		_, ok := e.(float64)
-		return ok
+		return ast.IsNumber(e)
 	case config.FieldBoolean:
 		_, ok := e.(bool)
 		return ok
@@ -682,18 +701,18 @@ func elementKindOK(t config.FieldType, e any) bool {
 }
 
 // checkNumericBounds applies the field's optional min/max validators to n.
-func checkNumericBounds(f *config.Field, path string, n float64) ValidationErrors {
+func checkNumericBounds(f *config.Field, path string, n any) ValidationErrors {
 	if f.Validators == nil {
 		return nil
 	}
 	var errs ValidationErrors
-	if f.Validators.Min != nil && n < *f.Validators.Min {
+	if f.Validators.Min != nil && ast.CompareNumbers(n, *f.Validators.Min) < 0 {
 		errs = append(errs, &ValidationError{Code: CodeValueOutOfBounds, Path: path, Field: f.Name,
-			Message: fmt.Sprintf("value %g is below minimum %g", n, *f.Validators.Min)})
+			Message: fmt.Sprintf("value %v is below minimum %g", n, *f.Validators.Min)})
 	}
-	if f.Validators.Max != nil && n > *f.Validators.Max {
+	if f.Validators.Max != nil && ast.CompareNumbers(n, *f.Validators.Max) > 0 {
 		errs = append(errs, &ValidationError{Code: CodeValueOutOfBounds, Path: path, Field: f.Name,
-			Message: fmt.Sprintf("value %g is above maximum %g", n, *f.Validators.Max)})
+			Message: fmt.Sprintf("value %v is above maximum %g", n, *f.Validators.Max)})
 	}
 	return errs
 }
@@ -741,9 +760,9 @@ func checkRegexPolicy(c *config.Config, path string, cond *ast.Condition) Valida
 	}
 	if cond.Value != nil {
 		if s, ok := cond.Value.AsString(); ok {
-			if max := config.EffectiveMaxRegexLength(c.Policy); max > 0 && len(s) > max {
+			if n, max := utf8.RuneCountInString(s), config.EffectiveMaxRegexLength(c.Policy); max > 0 && n > max {
 				errs = append(errs, &ValidationError{Code: CodeRegexPatternLong, Path: path, Field: cond.Field,
-					Message: fmt.Sprintf("regex pattern is %d characters, above the limit of %d", len(s), max)})
+					Message: fmt.Sprintf("regex pattern is %d characters, above the limit of %d", n, max)})
 			} else if frag, unsafe := UnsafeRegexShape(s); unsafe {
 				// Only when the length cap passed: on an over-long pattern the
 				// length is the finding, and running a second scan to report a

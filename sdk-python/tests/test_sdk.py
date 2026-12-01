@@ -431,6 +431,20 @@ def test_common_session_types_are_serialized(fake_binary, forge, ok_response):
     assert scope["tenantId"] == "12345678-1234-5678-1234-567812345678"
 
 
+def test_large_integer_ids_are_sent_exactly(fake_binary, forge, ok_response):
+    """An id past 2**53 rounded through a float is a different id, and in a scope
+    that is another tenant's."""
+    fake = fake_binary(ok_response(sql="SELECT 1"))
+
+    forge.query("orders").scope(
+        {"int": 9007199254740993, "decimal": Decimal("9007199254740993"), "scale": Decimal("7.00")}
+    ).to_sql()
+
+    scope = fake.invocations()[0]["scope"]
+    assert scope == {"int": 9007199254740993, "decimal": 9007199254740993, "scale": 7}
+    assert all(isinstance(v, int) for v in scope.values())
+
+
 def test_an_unserializable_scope_value_names_the_type(fake_binary, forge, ok_response):
     fake_binary(ok_response(sql="SELECT 1"))
 

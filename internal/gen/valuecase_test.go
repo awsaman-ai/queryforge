@@ -86,7 +86,7 @@ func TestValueCaseAppliesToBothBackends(t *testing.T) {
 		{"lower rule folds down", testutil.Comp("email", OpEquals, testutil.VStr("Sam@Example.COM")),
 			"sam@example.com", `{"email":"sam@example.com"}`},
 		{"notEquals is covered too", testutil.Comp("status", OpNotEquals, testutil.VEnum("cancelled")),
-			"CANCELLED", `{"status":{"$exists":true,"$ne":"CANCELLED"}}`},
+			"CANCELLED", `{"status":{"$nin":["CANCELLED",null]}}`},
 		{"no rule leaves the value alone", testutil.Comp("statusPlain", OpEquals, testutil.VEnum("shipped")),
 			"shipped", `{"status2":"shipped"}`},
 	}
@@ -119,7 +119,7 @@ func TestValueCaseAppliesToEveryStringOperator(t *testing.T) {
 		{"in list", testutil.Comp("status", OpIn, testutil.VArr("shipped", "cancelled")),
 			[]any{"SHIPPED", "CANCELLED"}, `{"status":{"$in":["SHIPPED","CANCELLED"]}}`},
 		{"notIn list", testutil.Comp("status", OpNotIn, testutil.VArr("shipped")),
-			[]any{"SHIPPED"}, `{"status":{"$exists":true,"$nin":["SHIPPED"]}}`},
+			[]any{"SHIPPED"}, `{"status":{"$nin":["SHIPPED",null]}}`},
 		{"between endpoints", testutil.Comp("code", OpBetween, testutil.VArr("aa", "zz")),
 			[]any{"AA", "ZZ"}, `{"code":{"$gte":"AA","$lte":"ZZ"}}`},
 		// LIKE and $regex build a pattern around the value: the fold must happen

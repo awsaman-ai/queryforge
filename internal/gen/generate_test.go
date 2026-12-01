@@ -18,7 +18,7 @@ func TestSQLGolden(t *testing.T) {
 	c := testutil.GenConfig(t)
 	r := testutil.GenSQL(t, c, testutil.CanonicalQuery())
 
-	want := "SELECT * FROM orders WHERE (status = $1 AND created_at >= $2 AND refunded = $3 AND tags @> ARRAY[$4, $5]) ORDER BY created_at DESC LIMIT 50"
+	want := "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE (status = $1 AND created_at >= $2 AND refunded = $3 AND tags @> ARRAY[$4, $5]) ORDER BY created_at DESC LIMIT 50"
 	if r.SQL != want {
 		t.Errorf("SQL mismatch:\n got: %s\nwant: %s", r.SQL, want)
 	}
@@ -81,7 +81,7 @@ func TestInjectionStaysInArgs(t *testing.T) {
 	if strings.Contains(strings.ToUpper(r.SQL), "DROP") {
 		t.Errorf("value leaked into SQL text: %s", r.SQL)
 	}
-	if r.SQL != "SELECT * FROM orders WHERE customer_name = $1 LIMIT 50" {
+	if r.SQL != "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE customer_name = $1 LIMIT 50" {
 		t.Errorf("unexpected SQL: %s", r.SQL)
 	}
 	if len(r.Args) != 1 || r.Args[0] != evil {
@@ -119,13 +119,13 @@ func TestSQLOperators(t *testing.T) {
 		want string
 		args []any
 	}{
-		{"contains string", testutil.Comp("customerName", OpContains, testutil.VStr("amy")), "SELECT * FROM orders WHERE customer_name LIKE $1 LIMIT 50", []any{"%amy%"}},
-		{"startsWith", testutil.Comp("customerName", OpStartsWith, testutil.VStr("amy")), "SELECT * FROM orders WHERE customer_name LIKE $1 LIMIT 50", []any{"amy%"}},
-		{"endsWith", testutil.Comp("customerName", OpEndsWith, testutil.VStr("amy")), "SELECT * FROM orders WHERE customer_name LIKE $1 LIMIT 50", []any{"%amy"}},
-		{"in enum", testutil.Comp("status", OpIn, testutil.VArr("PLACED", "DELIVERED")), "SELECT * FROM orders WHERE status IN ($1, $2) LIMIT 50", []any{"PLACED", "DELIVERED"}},
-		{"between number", testutil.Comp("amount", OpBetween, testutil.VArr(float64(10), float64(100))), "SELECT * FROM orders WHERE amount BETWEEN $1 AND $2 LIMIT 50", []any{float64(10), float64(100)}},
-		{"isNull", testutil.Comp("status", OpIsNull, nil), "SELECT * FROM orders WHERE status IS NULL LIMIT 50", nil},
-		{"tags contains", testutil.Comp("tags", OpContains, testutil.VStr("premium")), "SELECT * FROM orders WHERE tags @> ARRAY[$1] LIMIT 50", []any{"premium"}},
+		{"contains string", testutil.Comp("customerName", OpContains, testutil.VStr("amy")), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE customer_name LIKE $1 LIMIT 50", []any{"%amy%"}},
+		{"startsWith", testutil.Comp("customerName", OpStartsWith, testutil.VStr("amy")), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE customer_name LIKE $1 LIMIT 50", []any{"amy%"}},
+		{"endsWith", testutil.Comp("customerName", OpEndsWith, testutil.VStr("amy")), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE customer_name LIKE $1 LIMIT 50", []any{"%amy"}},
+		{"in enum", testutil.Comp("status", OpIn, testutil.VArr("PLACED", "DELIVERED")), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE status IN ($1, $2) LIMIT 50", []any{"PLACED", "DELIVERED"}},
+		{"between number", testutil.Comp("amount", OpBetween, testutil.VArr(float64(10), float64(100))), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE amount BETWEEN $1 AND $2 LIMIT 50", []any{float64(10), float64(100)}},
+		{"isNull", testutil.Comp("status", OpIsNull, nil), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE status IS NULL LIMIT 50", nil},
+		{"tags contains", testutil.Comp("tags", OpContains, testutil.VStr("premium")), "SELECT status, refunded, created_at, amount, tags, customer_name FROM orders WHERE tags @> ARRAY[$1] LIMIT 50", []any{"premium"}},
 	}
 	for _, tc := range cases {
 		r := testutil.GenSQL(t, c, testutil.Single(tc.cmp))
@@ -283,13 +283,13 @@ func TestProjectionExcludesNonReturnableByDefault(t *testing.T) {
 	}
 }
 
-// TestProjectionStaysWideWhenNothingHidden guards against over-correcting: a
-// config that hides nothing should keep the compact "*" form.
-func TestProjectionStaysWideWhenNothingHidden(t *testing.T) {
+// TestProjectionIsNeverWide: a config that hides nothing still lists its columns.
+// "*" would also return columns the config has never heard of (BUG-20).
+func TestProjectionIsNeverWide(t *testing.T) {
 	c := testutil.GenConfig(t) // every field returnable
 	q := &Query{Version: "1.0", Entity: "Order"}
-	if got := testutil.GenSQL(t, c, q).SQL; !strings.Contains(got, "SELECT *") {
-		t.Errorf("expected SELECT * when no field is hidden; got %q", got)
+	if got := testutil.GenSQL(t, c, q).SQL; strings.Contains(got, "*") {
+		t.Errorf("wide projection emitted; got %q", got)
 	}
 }
 

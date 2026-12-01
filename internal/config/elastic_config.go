@@ -11,8 +11,8 @@ package config
 // half of that contract.
 
 import (
+	"encoding/json"
 	"fmt"
-	"strconv"
 	"strings"
 
 	"github.com/awsaman-ai/queryforge/internal/ast"
@@ -142,6 +142,12 @@ func dateToken(g DateGranularity) (string, bool) {
 // validateElasticSource checks one Elasticsearch/OpenSearch backend's source
 // configuration.
 func (c *Config) validateElasticSource(backend string, bc BackendConfig) error {
+	// These belong to other backends. Ignoring them sent the search to the entity
+	// name while the config appeared to say otherwise.
+	if bc.Name != "" || bc.Table != "" || bc.Collection != "" {
+		return fmt.Errorf("config: backends.%s sets name, table or collection, which this backend does not read; "+
+			"use index, indexes, alias or routing", backend)
+	}
 	if n := bc.elasticSourceCount(); n > 1 {
 		return fmt.Errorf("config: backends.%s sets more than one source mode "+
 			"(index, indexes, alias, and routing are mutually exclusive)", backend)
@@ -338,7 +344,7 @@ func (c *Config) validateRoutingCondition(where string, cond RoutingCondition, r
 	}
 	switch f.Type {
 	case FieldNumber:
-		if _, err := strconv.ParseFloat(cond.Value, 64); err != nil {
+		if n, ok := ast.NumberFromJSON(json.Number(cond.Value)); !ok || !ast.IsNumber(n) {
 			return fmt.Errorf("config: %s value %q is not a valid number for field %q", where, cond.Value, cond.Field)
 		}
 	case FieldDate:

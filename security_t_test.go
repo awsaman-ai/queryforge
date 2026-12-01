@@ -264,7 +264,7 @@ func TestS3ValidatorRejectsCatastrophicRegex(t *testing.T) {
 	}
 	// The message is fed back to the model as a repair hint, so it has to say
 	// what to do instead, not just that something was wrong.
-	if !strings.Contains(err.Error(), "bounded repetition") {
+	if !strings.Contains(err.Error(), "remove one of the two repetitions") {
 		t.Errorf("message does not tell the model how to fix it: %v", err)
 	}
 }

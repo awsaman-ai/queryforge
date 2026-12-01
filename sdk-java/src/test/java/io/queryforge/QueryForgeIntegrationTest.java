@@ -125,6 +125,21 @@ class QueryForgeIntegrationTest {
     }
 
     @Test
+    @DisplayName("an integer id past 2^53 survives the round trip exactly")
+    void largeIntegerScopeIsExact() {
+        long big = 9007199254740993L; // 2^53 + 1: a double rounds it to another id
+        QueryForgeResult result =
+                QueryForge.postgres(TestSupport.config()).generate(
+                        TestSupport.validAst(), Collections.singletonMap("tenant_id", (Object) big));
+        assertTrue(result.getArgs().contains(big), "args: " + result.getArgs());
+
+        java.math.BigInteger unsigned = new java.math.BigInteger("18446744073709551615");
+        result = QueryForge.postgres(TestSupport.config()).generate(
+                TestSupport.validAst(), Collections.singletonMap("tenant_id", (Object) unsigned));
+        assertTrue(result.getArgs().contains(unsigned), "args: " + result.getArgs());
+    }
+
+    @Test
     @DisplayName("withScope applies to every query the instance produces")
     void instanceScopeApplies() {
         QueryForgeResult result = QueryForge.postgres(TestSupport.config())

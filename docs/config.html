@@ -394,7 +394,7 @@ ORDER BY created_at DESC LIMIT 20
     <tr><td><code>filterable</code></td><td>boolean</td><td class="default">true</td><td>May appear in filter predicates (WHERE / find).</td></tr>
     <tr><td><code>searchable</code></td><td>boolean</td><td class="default">string→true, else false</td><td>May use text-search operators (<code>contains, startsWith, endsWith, regex</code>).</td></tr>
     <tr><td><code>sortable</code></td><td>boolean</td><td class="default">array→false, else true</td><td>May appear in the sort list.</td></tr>
-    <tr><td><code>returnable</code></td><td>boolean</td><td class="default">true</td><td>May appear in the result projection (<code>select</code>).</td></tr>
+    <tr><td><code>returnable</code></td><td>boolean</td><td class="default">true</td><td>May appear in the result projection (<code>select</code>). When omitted it follows <code>queryable</code>, so hiding a field from questions hides it from results too.</td></tr>
     <tr><td><code>indexed</code></td><td>boolean</td><td class="default">false</td><td>Field is backed by a DB index. A hint — see <a href="#hints">indexed &amp; priority</a>.</td></tr>
     <tr><td><code>priority</code></td><td>number</td><td class="default">0</td><td>Relative importance; higher sorts earlier in predicates and the prompt. A hint.</td></tr>
     <tr><td><code>validators</code></td><td>object</td><td class="default">none</td><td>Numeric bounds: <code>{"min":0,"max":100}</code>. Enforced during validation.</td></tr>
@@ -527,8 +527,8 @@ ORDER BY created_at DESC LIMIT 20
     <tr><td><code>sortable</code></td><td>Usable in <code>sort</code>.</td><td>Sort on the field is rejected.</td></tr>
     <tr><td><code>returnable</code></td><td>May appear in results at all.</td><td>Selecting the field is rejected, <em>and</em> it is excluded from the default projection.</td></tr>
   </table></div>
-  <p class="muted">Use <code>queryable: false</code> + <code>returnable: false</code> together to fully hide a sensitive column (e.g. an SSN) from both querying and results.</p>
-  <div class="note"><strong>How <code>returnable: false</code> is enforced.</strong> It is not only a guard on explicit <code>select</code> lists. As soon as any field in the config is non-returnable, QueryForge stops emitting the wide form (<code>SELECT *</code>, or an unprojected Mongo <code>find</code>) and instead emits an explicit allow-list of the returnable columns — because <code>SELECT *</code> would return the hidden column straight from the database and silently defeat the exclusion. Configs that hide nothing keep the compact <code>SELECT *</code>. If <em>every</em> field is non-returnable the projection would be empty, which is invalid SQL and means "return everything" in Mongo, so QueryForge reports an error instead.</div>
+  <p class="muted"><code>queryable: false</code> fully hides a sensitive column (e.g. an SSN) from both querying and results. Add <code>returnable: true</code> only if the column should come back without being queryable.</p>
+  <div class="note"><strong>How <code>returnable: false</code> is enforced.</strong> It is not only a guard on explicit <code>select</code> lists. QueryForge always emits an explicit list of the returnable columns, never <code>SELECT *</code> or an unprojected Mongo <code>find</code>, so a column the config hides, or has never declared, is not returned. A config is rejected at load if a returnable field would bring a hidden one back with it: the same column under two names, or a Mongo or Elasticsearch parent object that contains the hidden path. If <em>every</em> field is non-returnable the projection would be empty, which is invalid SQL and means "return everything" in Mongo, so QueryForge reports an error instead.</div>
 
   <h2 id="valuecase">Value case — matching a column that stores UPPERCASE <span class="pill">v0.0.9</span></h2>
   <p>Databases and people rarely agree on case. A <code>status</code> column holding <code>SHIPPED</code> will never match the <code>shipped</code> someone typed, and asking the model to shout is both unreliable and beside the point: the case belongs to the storage, not to the question. <code>valueCase</code> states it once, per field:</p>
@@ -587,7 +587,7 @@ ORDER BY created_at DESC LIMIT 20
     <tr><td><code>gt</code> / <code>lt</code> / <code>gte</code> / <code>lte</code></td><td>Numeric comparison</td><td>scalar (number)</td></tr>
     <tr><td><code>between</code></td><td>Inclusive range; with a <code>period</code>, the half-open calendar range it names</td><td>array of exactly 2, or a period</td></tr>
     <tr><td><code>in</code> / <code>notIn</code></td><td>Membership in a set</td><td>array</td></tr>
-    <tr><td><code>contains</code></td><td>Substring (string) or element membership (array)</td><td>scalar</td></tr>
+    <tr><td><code>contains</code></td><td>Substring (string) or element membership (array). On Elasticsearch/OpenSearch, a string field matches the words as a phrase.</td><td>scalar</td></tr>
     <tr><td><code>containsAny</code> / <code>containsAll</code></td><td>Array overlap / superset</td><td>array</td></tr>
     <tr><td><code>startsWith</code> / <code>endsWith</code></td><td>Prefix / suffix match</td><td>scalar (string)</td></tr>
     <tr><td><code>regex</code></td><td>Regular-expression match</td><td>scalar (string)</td></tr>
@@ -646,13 +646,13 @@ Elasticsearch  { "range": { "createdAt": { "gte": "…", "lt": "…" } } }</code
   <div class="tablewrap"><table>
     <tr><th>Key</th><th>Type</th><th>Description</th></tr>
     <tr><td><code>limit</code></td><td>number</td><td>Default row limit applied when the query omits one.</td></tr>
-    <tr><td><code>maxLimit</code></td><td>number</td><td>Ceiling; a query requesting more is rejected.</td></tr>
+    <tr><td><code>maxLimit</code></td><td>number</td><td>Ceiling on every query. Requesting more is rejected, and a query that states no limit is capped to it. <code>limit</code> may not be set above it. A limit of <code>0</code> is rejected.</td></tr>
   </table></div>
   <h3>policy</h3>
   <div class="tablewrap"><table>
     <tr><th>Key</th><th>Type</th><th>Description</th></tr>
     <tr><td><code>maxNestingDepth</code></td><td>number</td><td>Maximum filter-tree depth; <code>0</code> = unlimited. Guards against pathological nesting. Checked <em>as</em> the tree is walked, so an over-deep filter is not fully traversed first.</td></tr>
-    <tr><td><code>denyRegexOn</code></td><td>string[]</td><td>Field names on which <code>regex</code> is forbidden (ReDoS / PII safety).</td></tr>
+    <tr><td><code>denyRegexOn</code></td><td>string[]</td><td>Field names on which <code>regex</code> is forbidden (ReDoS / PII safety). Every name must be a registered field.</td></tr>
     <tr><td><code>allowRegexOn</code></td><td>string[]</td><td>Turns regex into an opt-<em>in</em> capability: when this lists any field, <code>regex</code> is legal on those fields and no others. Preferred over <code>denyRegexOn</code> for new configs — a deny-list leaves regex on for every field it forgets to name, and the cost of a pattern like <code>(a+)+$</code> is paid by the database server.</td></tr>
     <tr><td><code>requires</code></td><td>object[]</td><td>Cross-field business rules — "using this field also requires using that one". See <a href="#requires">Field rules</a>.</td></tr>
   </table></div>
@@ -665,19 +665,26 @@ Elasticsearch  { "range": { "createdAt": { "gte": "…", "lt": "…" } } }</code
     <tr><td><code>maxListLength</code></td><td>number</td><td>500</td><td>Elements in an <code>in</code>/<code>notIn</code>/<code>containsAny</code>/<code>containsAll</code> value. Each becomes one bound placeholder.</td></tr>
     <tr><td><code>maxValueLength</code></td><td>number</td><td>4096</td><td>Characters in a single string literal.</td></tr>
     <tr><td><code>maxRegexLength</code></td><td>number</td><td>256</td><td>Characters in a <code>regex</code> pattern.</td></tr>
+    <tr><td><code>maxQuestionLength</code></td><td>number</td><td>16000</td><td>Characters in the question. Checked before any model is called.</td></tr>
     <tr><td><code>maxSuggestCalls</code></td><td>number</td><td>10</td><td>How many unknown fields get "did you mean" suggestions. Each suggestion runs an edit-distance pass over every field and synonym, so an AST full of nonsense is the most expensive thing to reject.</td></tr>
-    <tr><td><code>mutationVerbs</code></td><td>string[]</td><td>none</td><td>Extra write verbs (single words, e.g. <code>"waive"</code>, <code>"quarantine"</code>) that make a request starting with them draw the "this changes data" warning, on top of the built-in list. Advisory only; never rejects a query.</td></tr>
+    <tr><td><code>mutationVerbs</code></td><td>string[]</td><td>none</td><td>Extra write verbs (single words, e.g. <code>"waive"</code>, <code>"quarantine"</code>) that make a request that uses one as an instruction draw the "this changes data" warning, on top of the built-in list. Advisory only; never rejects a query.</td></tr>
   </table></div>
 
-  <p><strong>One regex rule has no key and cannot be switched off.</strong> A pattern that nests an unbounded quantifier inside a quantified group — <code>(a+)+</code>, <code>(x+x+)+y</code>, <code>^(\w+\s?)*$</code> — is rejected with <code>regex_unsafe</code>, whatever <code>allowRegexOn</code> says. Those take exponential time <em>in the database process</em>, once per row, and are reachable from an ordinary English sentence; unlike the two gates above, there is no legitimate use to weigh against. Rewrite with a bounded repetition such as <code>{1,20}</code>. The check is structural and narrow on purpose — it does not catch alternation overlap like <code>(a|ab)*</code>, so <a href="https://github.com/awsaman-ai/queryforge/blob/main/SECURITY.md">set a statement timeout at the database</a> as well.</p>
+  <p><strong>One regex rule has no key and cannot be switched off.</strong> A pattern that nests an unbounded quantifier inside a quantified group — <code>(a+)+</code>, <code>(x+x+)+y</code>, <code>^(\w+\s?)*$</code> — is rejected with <code>regex_unsafe</code>, whatever <code>allowRegexOn</code> says. Those take exponential time <em>in the database process</em>, once per row, and are reachable from an ordinary English sentence; unlike the two gates above, there is no legitimate use to weigh against. Remove one of the two repetitions (<code>a+</code> instead of <code>(a+)+</code>). A high bound on the outer group, such as <code>(a+){1,20}</code>, is rejected as well; counts below 10, as in <code>([0-9]+\.){3}</code>, are allowed. The check is structural and narrow on purpose — it does not catch alternation overlap like <code>(a|ab)*</code>, so <a href="https://github.com/awsaman-ai/queryforge/blob/main/SECURITY.md">set a statement timeout at the database</a> as well.</p>
 
   <h3 id="nulls">NULL and missing fields across backends</h3>
 
   <p>SQL uses three-valued logic: <code>status &lt;&gt; 'CANCELLED'</code> is <code>NULL</code> — not <code>TRUE</code> — for a row whose status is <code>NULL</code>, so that row is <em>excluded</em>. MongoDB has no such rule: <code>$ne</code>, <code>$nin</code> and <code>$nor</code> all <em>match</em> a document that lacks the field.</p>
 
-  <p>QueryForge follows the SQL reading on both, because it is the one that never over-returns. The Mongo generator adds <code>"$exists": true</code> to <code>notEquals</code>, to <code>notIn</code>, and to a <code>NOT</code> whose single child is a value comparison, so the same AST selects the same logical rows on either backend.</p>
+  <p>QueryForge follows the SQL reading on both, because it is the one that never over-returns. A Mongo <code>notEquals</code> or <code>notIn</code> excludes null as well as the listed values, and <code>NOT</code> is moved down to the individual predicates (De Morgan), each of which requires a non-null field. The same AST therefore selects the same logical rows on either backend, whether a field is missing or stored as an explicit null.</p>
 
-  <p>Two deliberate exceptions. <code>isNull</code>/<code>isNotNull</code> are <em>about</em> absence and already agree, so they are left alone. And a <code>NOT</code> over a whole logical subtree keeps plain <code>$nor</code>: there is no single field to require, and requiring all of them would be wrong — SQL's <code>NOT(A AND B)</code> is <code>TRUE</code> when <code>A</code> is <code>NULL</code> and <code>B</code> is <code>FALSE</code>, so the row comes back even though A's column is empty. Negate individual predicates rather than groups if you need the two backends to agree exactly there.</p>
+  <p>Two exceptions. A <code>NOT</code> over predicates on one array of sub-documents is kept whole and means "no element matches". And Elasticsearch cannot tell an empty array from a missing one, so a negated array predicate there skips documents whose array is empty.</p>
+
+  <h3 id="numbers">Large integers and fractions</h3>
+
+  <p>Integers are exact end to end, so 64-bit ids such as Snowflake ids are safe in a scope and in an AST: a value of 2<sup>53</sup> or more is bound as a 64-bit integer. A <em>floating-point</em> scope value that large is refused, because its low digits are already gone; pass an integer or a string.</p>
+
+  <p>On Postgres, the <code>pgx</code> driver sends a number in the column's own type, so comparing an <em>integer</em> column with <code>150.5</code> compares it with <code>150</code>. Expose the column as <code>numeric</code> through a view if fractional questions about an integer column matter to you.</p>
 
   <h2 id="requires">Field rules — one field needs another <span class="pill">v1.2.2</span></h2>
 
@@ -697,11 +704,11 @@ Elasticsearch  { "range": { "createdAt": { "gte": "…", "lt": "…" } } }</code
     <tr><th>Key</th><th>Required?</th><th>What it's for</th></tr>
     <tr><td><code>when.field</code></td><td>yes</td><td>The field that triggers the rule. Must be a registered field name.</td></tr>
     <tr><td><code>when.operators</code></td><td>no</td><td>Which operators on that field trigger it. Omit it and <em>any</em> operator on the field triggers the rule.</td></tr>
-    <tr><td><code>requireAlsoOneOf</code></td><td>yes</td><td>One or more field names. The question must filter <strong>at least one</strong> of them somewhere — anywhere in the filter tree, not necessarily next to the trigger. This is an "any of", not an "all of": list two fields and either one satisfies the rule.</td></tr>
+    <tr><td><code>requireAlsoOneOf</code></td><td>yes</td><td>One or more field names. The question must filter <strong>at least one</strong> of them by value, on the same rows: a companion in a different <code>OR</code> branch, or one tested only with <code>isNull</code>/<code>isNotNull</code>, does not count, and the trigger itself may not be listed. This is an "any of", not an "all of": list two fields and either one satisfies the rule.</td></tr>
     <tr><td><code>message</code></td><td>no</td><td>Shown to the caller when the rule fires. Omit it and QueryForge writes one for you naming both sides of the rule.</td></tr>
   </table></div>
 
-  <p>Read the whole thing as one sentence: <em>"when <code>passportExpiry</code> is filtered with <code>before</code>, <code>after</code>, or <code>between</code>, the question must also filter <code>country</code> somewhere."</em> Ask <em>"passports expiring this month for travelers from India"</em> and both fields are present, so it runs normally. Ask just <em>"passports that are expired"</em> and it is refused, with the message above.</p>
+  <p>Read the whole thing as one sentence: <em>"when <code>passportExpiry</code> is filtered with <code>before</code>, <code>after</code>, or <code>between</code>, the question must also filter <code>country</code>."</em> Ask <em>"passports expiring this month for travelers from India"</em> and both fields are present, so it runs normally. Ask just <em>"passports that are expired"</em> and it is refused, with the message above.</p>
 
   <h3>It only runs on an AST that is already legal</h3>
   <p>A rule like this is checked <strong>last</strong>, after every ordinary check (unknown fields, bad operators, out-of-domain values) has already passed. An AST with an unknown field is rejected for that reason and never reaches the business-rule check at all — you get one clear problem to fix, not two overlapping ones.</p>

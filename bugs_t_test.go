@@ -216,20 +216,20 @@ func TestQFT004NegationRequiresTheFieldToExist(t *testing.T) {
 			name: "notEquals",
 			cond: &Condition{Type: CondComparison, Field: "status", Operator: OpNotEquals,
 				Value: &Value{Kind: KindEnum, V: "CANCELLED"}},
-			want: `{"status":{"$exists":true,"$ne":"CANCELLED"}}`,
+			want: `{"status":{"$nin":["CANCELLED",null]}}`,
 		},
 		{
 			name: "notIn",
 			cond: &Condition{Type: CondComparison, Field: "status", Operator: OpNotIn,
 				Value: &Value{Kind: KindArray, V: []any{"CANCELLED"}}},
-			want: `{"status":{"$exists":true,"$nin":["CANCELLED"]}}`,
+			want: `{"status":{"$nin":["CANCELLED",null]}}`,
 		},
 		{
 			name: "NOT over a comparison",
 			cond: &Condition{Type: CondLogical, Op: OpNOT, Children: []*Condition{{
 				Type: CondComparison, Field: "status", Operator: OpEquals,
 				Value: &Value{Kind: KindEnum, V: "CANCELLED"}}}},
-			want: `{"$and":[{"$nor":[{"status":"CANCELLED"}]},{"status":{"$exists":true}}]}`,
+			want: `{"$and":[{"$nor":[{"status":"CANCELLED"}]},{"status":{"$ne":null}}]}`,
 		},
 	}
 	for _, tc := range cases {
@@ -256,7 +256,7 @@ func TestQFT004NullOperatorsAreNotGuarded(t *testing.T) {
 		{Type: CondComparison, Field: "status", Operator: OpIsNotNull}}}
 
 	got := tFilter(t, testutil.TGen(t, c, q, "mongo"))
-	if strings.Contains(got, "$exists") {
+	if want := `{"status":null}`; got != want {
 		t.Errorf("existence guard wrongly applied to a null operator: %s", got)
 	}
 }
@@ -315,7 +315,7 @@ func TestQFT005MySQLDialect(t *testing.T) {
 // MySQL cannot parse OFFSET without LIMIT.
 func TestQFT005MySQLOffsetWithoutLimit(t *testing.T) {
 	c := tConfig(t)
-	c.Defaults.Limit = 0
+	c.Defaults.Limit, c.Defaults.MaxLimit = 0, 0 // a ceiling would supply the limit
 	q := NewQuery("Order")
 	q.Offset = ast.IntPtr(20)
 
@@ -630,7 +630,7 @@ func TestNegationIsEquivalentAcrossBackends(t *testing.T) {
 		t.Fatalf("unexpected SQL: %s", sql)
 	}
 	// SQL's <> excludes NULL rows; the Mongo document must exclude missing ones.
-	if got := tFilter(t, testutil.TGen(t, c, q, "mongo")); !strings.Contains(got, `"$exists":true`) {
+	if got := tFilter(t, testutil.TGen(t, c, q, "mongo")); !strings.Contains(got, `"$nin":["CANCELLED",null]`) {
 		t.Errorf("mongo would return documents SQL excludes: %s", got)
 	}
 }

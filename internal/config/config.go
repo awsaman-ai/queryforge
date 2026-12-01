@@ -9,12 +9,15 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 	// Embeds the IANA zone database (~450 KB) so a "timezone" key resolves on
 	// hosts without one — Windows, and the scratch/distroless images the engine
 	// binary the SDKs spawn is commonly shipped in. Still standard library only.
@@ -329,6 +332,9 @@ func (m ModelConfig) validateModelBlock(where string) error {
 	if err := m.validateProtocol(where); err != nil {
 		return err
 	}
+	if err := m.validateSettings(where); err != nil {
+		return err
+	}
 	return m.validateAWS(where)
 }
 
@@ -372,7 +378,7 @@ func (m ModelConfig) Label() string {
 	case m.Provider != "":
 		return m.Provider
 	case m.BaseURL != "":
-		return m.BaseURL
+		return redactURL(m.BaseURL) // it reaches logs and errors, and may hold a token
 	default:
 		return "model"
 	}
@@ -810,6 +816,10 @@ type Policy struct {
 	MaxRegexLength  int `json:"maxRegexLength,omitempty"`  // characters in a regex pattern
 	MaxSuggestCalls int `json:"maxSuggestCalls,omitempty"` // unknown fields that get "did you mean" suggestions
 
+	// MaxQuestionLength bounds the question itself, in characters, before any
+	// model is called: each attempt and each fallback sends (and bills) all of it.
+	MaxQuestionLength int `json:"maxQuestionLength,omitempty"`
+
 	// MutationVerbs extends the built-in list of write verbs (close, delete,
 	// refund, dispatch, …) that make a request draw the "this changes data"
 	// advisory. Write verbs are domain-specific — "waive" in billing, "recall"
@@ -873,8 +883,9 @@ const (
 
 // FieldRequirement is one business rule: filtering When.Field (optionally only
 // with one of When.Operators) makes the query meaningless unless the question
-// also filters at least one field in RequireAlsoOneOf, anywhere in the filter
-// tree. See PolicyViolationError for how a broken rule is reported.
+// also filters at least one field in RequireAlsoOneOf by value, on the same rows:
+// a companion in another OR branch, or one tested only with isNull/isNotNull,
+// does not count. See PolicyViolationError for how a broken rule is reported.
 type FieldRequirement struct {
 	When             RequirementTrigger `json:"when"`
 	RequireAlsoOneOf []string           `json:"requireAlsoOneOf"`
@@ -901,6 +912,9 @@ const (
 	DefaultMaxValueLength  = 4096
 	DefaultMaxRegexLength  = 256
 	DefaultMaxSuggestCalls = 10
+
+	// About three times the longest question the QA corpus answers correctly.
+	DefaultMaxQuestionLength = 16000
 )
 
 // Length ceilings on the LLM-facing metadata strings (DisplayName/Description/
@@ -947,6 +961,10 @@ func EffectiveMaxSuggestCalls(p Policy) int {
 	return limitOr(p.MaxSuggestCalls, DefaultMaxSuggestCalls)
 }
 
+func EffectiveMaxQuestionLength(p Policy) int {
+	return limitOr(p.MaxQuestionLength, DefaultMaxQuestionLength)
+}
+
 // LoadConfig reads and parses a JSON config file.
 func LoadConfig(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -959,11 +977,21 @@ func LoadConfig(path string) (*Config, error) {
 // ParseConfig parses JSON config bytes, builds lookup indexes, and runs
 // structural self-validation so a broken config fails at load, not mid-query.
 func ParseConfig(data []byte) (*Config, error) {
+	// Ahead of the real decode, which resolves a repeated key by keeping the last:
+	// a second "policy" block silently discarded every guardrail in the first.
+	if err := rejectDuplicateKeys(data); err != nil {
+		return nil, fmt.Errorf("parse config: %w", err)
+	}
 	var c Config
 	dec := json.NewDecoder(strings.NewReader(string(data)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
 		return nil, fmt.Errorf("parse config: %w", err)
+	}
+	// One document and nothing after it. Decode stops at the end of the first
+	// value, so a second config, or the half of a bad merge, was ignored.
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return nil, fmt.Errorf("parse config: unexpected content after the config object")
 	}
 	if err := c.finalize(); err != nil {
 		return nil, err
@@ -1043,6 +1071,9 @@ func (c *Config) finalize() error {
 		return err
 	}
 	c.location = loc
+	if err := c.validateDefaults(); err != nil {
+		return err
+	}
 
 	// Check every model block's apiKeyEnv before anything else can go wrong.
 	// The field holds the NAME of an environment variable, never a key, and
@@ -1082,6 +1113,9 @@ func (c *Config) finalize() error {
 		f := &c.Fields[i]
 		if f.Name == "" {
 			return fmt.Errorf("config: field #%d has no name", i)
+		}
+		if err := validateFieldShape(f); err != nil {
+			return err
 		}
 		// An explicit SQL mapping becomes a column name in the statement text, so
 		// it is held to the identifier rule at load. The logical name is not
@@ -1207,10 +1241,27 @@ func (c *Config) finalize() error {
 			return fmt.Errorf("config: duplicate field %q", f.Name)
 		}
 		c.fieldByName[f.Name] = f
-		c.synonymIndex[strings.ToLower(f.Name)] = f
-		for _, syn := range f.Synonyms {
-			c.synonymIndex[strings.ToLower(syn)] = f
+	}
+	// Names first, then synonyms, each claimed by the first field that uses it: a
+	// synonym must not take over a real field's name, nor depend on field order.
+	for i := range c.Fields {
+		name := strings.ToLower(c.Fields[i].Name)
+		if c.synonymIndex[name] == nil {
+			c.synonymIndex[name] = &c.Fields[i]
 		}
+	}
+	for i := range c.Fields {
+		for _, syn := range c.Fields[i].Synonyms {
+			if key := strings.ToLower(syn); c.synonymIndex[key] == nil {
+				c.synonymIndex[key] = &c.Fields[i]
+			}
+		}
+	}
+	if err := c.validateConcealment(); err != nil {
+		return err
+	}
+	if err := c.validateMongoCollection(); err != nil {
+		return err
 	}
 
 	// Business-rule index routing references fields by name, so it can only be
@@ -1235,6 +1286,9 @@ func (c *Config) finalize() error {
 		}
 		c.Policy.MutationVerbs[i] = w
 	}
+	if err := c.validateRegexPolicy(); err != nil {
+		return err
+	}
 	if err := c.validatePolicyRequires(); err != nil {
 		return err
 	}
@@ -1258,12 +1312,17 @@ func (c *Config) validatePolicyRequires() error {
 		if r.When.Field == "" {
 			return fmt.Errorf("config: %s.when.field is required", where)
 		}
-		if _, ok := c.fieldByName[r.When.Field]; !ok {
+		trigger, ok := c.fieldByName[r.When.Field]
+		if !ok {
 			return fmt.Errorf("config: %s.when references field %q, which is not registered", where, r.When.Field)
 		}
 		for _, op := range r.When.Operators {
 			if !IsKnownOperator(ast.Operator(op)) {
 				return fmt.Errorf("config: %s.when.operators lists unknown operator %q", where, op)
+			}
+			if !trigger.AllowsOperator(ast.Operator(op)) {
+				return fmt.Errorf("config: %s.when.operators lists %q, which field %q does not allow, so the rule could never apply",
+					where, op, r.When.Field)
 			}
 		}
 		if len(r.RequireAlsoOneOf) == 0 {
@@ -1272,6 +1331,10 @@ func (c *Config) validatePolicyRequires() error {
 		for _, name := range r.RequireAlsoOneOf {
 			if _, ok := c.fieldByName[name]; !ok {
 				return fmt.Errorf("config: %s.requireAlsoOneOf references field %q, which is not registered", where, name)
+			}
+			if name == r.When.Field {
+				return fmt.Errorf("config: %s.requireAlsoOneOf lists %q, the field that triggers the rule, so the rule could never fail",
+					where, name)
 			}
 		}
 	}
@@ -1450,17 +1513,17 @@ func validDotPath(s string) bool {
 // explain itself still carries real context. Checked at load so a broken rule
 // fails here, not as a silently useless (or missing) prompt line at runtime.
 func validateFieldMetadata(f *Field) error {
-	if len(f.DisplayName) > MaxDisplayNameLength {
+	if n := utf8.RuneCountInString(f.DisplayName); n > MaxDisplayNameLength {
 		return fmt.Errorf("config: field %q displayName is %d characters, over the %d-character limit",
-			f.Name, len(f.DisplayName), MaxDisplayNameLength)
+			f.Name, n, MaxDisplayNameLength)
 	}
-	if len(f.Description) > MaxDescriptionLength {
+	if n := utf8.RuneCountInString(f.Description); n > MaxDescriptionLength {
 		return fmt.Errorf("config: field %q description is %d characters, over the %d-character limit",
-			f.Name, len(f.Description), MaxDescriptionLength)
+			f.Name, n, MaxDescriptionLength)
 	}
-	if len(f.ValueHint) > MaxValueHintLength {
+	if n := utf8.RuneCountInString(f.ValueHint); n > MaxValueHintLength {
 		return fmt.Errorf("config: field %q valueHint is %d characters, over the %d-character limit",
-			f.Name, len(f.ValueHint), MaxValueHintLength)
+			f.Name, n, MaxValueHintLength)
 	}
 
 	// freeText is the only shape of field a valueHint can describe: a string
@@ -1559,9 +1622,12 @@ func (f Field) EffectiveSearchable() bool { return boolOr(f.Searchable, f.Type =
 // false for arrays (ordering by an array is ill-defined) and true otherwise.
 func (f Field) EffectiveSortable() bool { return boolOr(f.Sortable, f.Type != FieldArray) }
 
-// EffectiveReturnable reports whether the field may appear in a projection.
-// Defaults to true when unset.
-func (f Field) EffectiveReturnable() bool { return boolOr(f.Returnable, true) }
+// EffectiveReturnable reports whether the field may appear in a projection. When
+// unset it follows queryable: a field hidden from questions is hidden from
+// results too unless the config says returnable:true. Returning it by default
+// meant a password_hash marked queryable:false came back in every query that
+// named no columns (BUG-14).
+func (f Field) EffectiveReturnable() bool { return boolOr(f.Returnable, f.EffectiveQueryable()) }
 
 // HasEnumValue reports whether s is in the field's enum domain.
 //

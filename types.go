@@ -266,6 +266,7 @@ const (
 	CodeRegexNotAllowed  = validate.CodeRegexNotAllowed
 	CodeRegexPatternLong = validate.CodeRegexPatternLong
 	CodeRegexUnsafe      = validate.CodeRegexUnsafe
+	CodeInvalidValue     = validate.CodeInvalidValue
 	CodeRegexDenied      = validate.CodeRegexDenied
 )
 
